@@ -1,12 +1,15 @@
 """Wolfram-Alpha style calculator CLI.
 
 Fast path (fastmath) -> sympy algebra -> OpenRouter LLM fallback, in that order,
-for every operation. Supports explicit subcommands (diff/integrate/simplify/solve/plot/eval)
-as well as free-form natural-language queries and an interactive REPL.
+for every operation. Supports explicit subcommands (diff/integrate/simplify/solve/
+limit/convert/plot/eval) as well as free-form natural-language queries and an
+interactive REPL with session variables (assignments and `ans`).
 """
 from __future__ import annotations
 
 import argparse
+import atexit
+import os
 import re
 import sys
 
@@ -16,14 +19,23 @@ from . import algebra
 from . import fastmath
 from . import llm
 from . import plot as plotmod
+from . import units as unitsmod
 
-_ERRORS = (algebra.AlgebraError, fastmath.FastMathError, llm.LLMError, plotmod.PlotError)
+try:
+    import readline
+except ImportError:  # not available on some platforms (e.g. stock Windows Python)
+    readline = None
+
+_ERRORS = (algebra.AlgebraError, fastmath.FastMathError, llm.LLMError, plotmod.PlotError, unitsmod.UnitError)
+_FALLBACK_TRIGGERS = (algebra.AlgebraError, unitsmod.UnitError)
 
 _ALIASES = {"derivative": "diff", "integral": "integrate", "graph": "plot"}
 _KNOWN_COMMANDS = {
     "eval", "diff", "derivative", "integrate", "integral",
-    "simplify", "solve", "plot", "graph", "repl",
+    "simplify", "solve", "limit", "convert", "plot", "graph", "repl",
 }
+
+_HISTORY_FILE = os.path.expanduser("~/.jodiecalc_history")
 
 
 def _add_plot_flags(sp):
@@ -57,6 +69,16 @@ def build_parser():
     sp = sub.add_parser("solve", help="solve an equation for a variable")
     sp.add_argument("expr", nargs="+")
     sp.add_argument("--var", default=None)
+
+    sp = sub.add_parser("limit", help="compute a limit")
+    sp.add_argument("expr", nargs="+")
+    sp.add_argument("--var", default=None)
+    sp.add_argument("--point", default=None, help="the point approached, e.g. 0, oo, -oo")
+    sp.add_argument("--dir", dest="direction", choices=["+", "-", "+-"], default=None)
+
+    sp = sub.add_parser("convert", help="convert a quantity between units")
+    sp.add_argument("value", help="quantity with its unit, e.g. '5 km' or '60 mph'")
+    sp.add_argument("target", help="target unit, e.g. miles, m/s, celsius")
 
     sp = sub.add_parser("plot", aliases=["graph"], help="plot one or more functions with braille dots")
     sp.add_argument("expr", nargs="+", help="one function per argument, e.g. plot 'sin(x)' 'cos(x)'")
@@ -103,39 +125,46 @@ def _fallback_query(text, var=None, order=None):
 
 
 def _try_or_fallback(mode, text, compute, render=print_result, fallback_query=None):
+    """Run compute(), rendering and returning its result -- or, if the algebra layer
+    can't handle it, fall through to the LLM and return that (already-printed) text.
+    The return value lets REPL callers bind ``ans`` to whatever was just produced."""
     try:
         result = compute()
-    except algebra.AlgebraError:
-        print(llm.fallback(mode, text if fallback_query is None else fallback_query))
-        return
+    except _FALLBACK_TRIGGERS:
+        text_result = llm.fallback(mode, text if fallback_query is None else fallback_query)
+        print(text_result)
+        return text_result
     render(result)
+    return result
 
 
-def run_eval(text):
-    try:
-        print(fastmath.format_number(fastmath.evaluate(text)))
-        return
-    except fastmath.FastMathError:
-        pass
-    _try_or_fallback("eval", text, lambda: algebra.do_eval(text))
+def run_eval(text, context=None):
+    if not context:
+        try:
+            value = fastmath.evaluate(text)
+            print(fastmath.format_number(value))
+            return value
+        except fastmath.FastMathError:
+            pass
+    return _try_or_fallback("eval", text, lambda: algebra.do_eval(text, context=context))
 
 
-def run_diff(text, var, order):
-    _try_or_fallback(
-        "diff", text, lambda: algebra.do_diff(text, var, order),
+def run_diff(text, var, order, context=None):
+    return _try_or_fallback(
+        "diff", text, lambda: algebra.do_diff(text, var, order, context=context),
         fallback_query=_fallback_query(text, var, order),
     )
 
 
-def run_integrate(text, var):
-    _try_or_fallback(
-        "integrate", text, lambda: algebra.do_integrate(text, var),
+def run_integrate(text, var, context=None):
+    return _try_or_fallback(
+        "integrate", text, lambda: algebra.do_integrate(text, var, context=context),
         fallback_query=_fallback_query(text, var),
     )
 
 
-def run_simplify(text):
-    _try_or_fallback("simplify", text, lambda: algebra.do_simplify(text))
+def run_simplify(text, context=None):
+    return _try_or_fallback("simplify", text, lambda: algebra.do_simplify(text, context=context))
 
 
 def _render_solve(result):
@@ -152,11 +181,62 @@ def _render_solve(result):
             print(f"{sym} = {sol}")
 
 
-def run_solve(text, var):
-    _try_or_fallback(
-        "solve", text, lambda: algebra.do_solve(text, var),
+def run_solve(text, var, context=None):
+    return _try_or_fallback(
+        "solve", text, lambda: algebra.do_solve(text, var, context=context),
         render=_render_solve, fallback_query=_fallback_query(text, var),
     )
+
+
+_LIMIT_AS_RE = re.compile(r"\bas\s+([a-zA-Z]\w*)\s*(?:->|→|=>|goes\s+to|approaches)\s*(\S+)\s*$", re.I)
+
+
+def _split_limit_clause(s):
+    m = _LIMIT_AS_RE.search(s)
+    if m:
+        return s[: m.start()].strip(), m.group(1), m.group(2)
+    return s.strip(), None, None
+
+
+def run_limit(text, var, point, direction=None, context=None):
+    if point is None:
+        text, clause_var, point = _split_limit_clause(text)
+        var = var or clause_var
+    fallback_query = f"{text} as {var or 'x'} -> {point}" if point is not None else text
+    return _try_or_fallback(
+        "limit", text, lambda: algebra.do_limit(text, var, point, direction, context=context),
+        fallback_query=fallback_query,
+    )
+
+
+_CONVERT_PREFIX_RE = re.compile(r"^convert\b[:\s]*(.*)$", re.I)
+_CONVERT_TO_RE = re.compile(r"^(.*?)\s+to\s+(.+)$", re.I)
+_CONVERT_IN_RE = re.compile(r"^(.*?)\s+in\s+(.+)$", re.I)
+_LEADING_NUMBER_RE = re.compile(r"^\s*[+-]?(?:\d+\.?\d*|\.\d+)")
+
+
+def _split_convert_text(s):
+    m = _CONVERT_TO_RE.match(s) or _CONVERT_IN_RE.match(s)
+    if not m:
+        return None
+    value, target = m.group(1).strip(), m.group(2).strip()
+    if not re.search(r"[a-zA-Z]", target):
+        # bare numbers on the right (e.g. "1 to 3") aren't a unit conversion
+        return None
+    return value, target
+
+
+def run_convert(value_text, target_text):
+    def _render(pair):
+        value, label = pair
+        print(f"{fastmath.format_number(value)} {label}")
+
+    result = _try_or_fallback(
+        "convert", f"{value_text} to {target_text}",
+        lambda: unitsmod.convert(value_text, target_text),
+        render=_render,
+    )
+    return result[0] if isinstance(result, tuple) else result
 
 
 class _RenderedPlot(Exception):
@@ -167,13 +247,15 @@ class _RenderedPlot(Exception):
         self.text = text
 
 
-def _prep_plot_expr(text, allow_full_render):
+def _prep_plot_expr(text, allow_full_render, context=None):
     try:
         expr = algebra.to_sympy(text)
+        expr = algebra.substitute_context(expr, context)
     except algebra.AlgebraError:
         rewritten = llm.fallback("plot", text)
         try:
             expr = algebra.to_sympy(rewritten)
+            expr = algebra.substitute_context(expr, context)
         except algebra.AlgebraError:
             # Only trust the LLM's "I rendered it myself" escape hatch when this is the
             # only function in the request -- otherwise it silently discards whatever
@@ -195,16 +277,17 @@ def _prep_plot_expr(text, allow_full_render):
     return expr, x
 
 
-def run_plot(exprs, xmin, xmax, ymin, ymax, width, height):
+def run_plot(exprs, xmin, xmax, ymin, ymax, width, height, context=None):
     functions = []
     for e in exprs:
         try:
-            expr, x = _prep_plot_expr(e, allow_full_render=len(exprs) == 1)
+            expr, x = _prep_plot_expr(e, allow_full_render=len(exprs) == 1, context=context)
         except _RenderedPlot as rendered:
             print(rendered.text)
-            return
+            return None
         functions.append((e, expr, x))
     print(plotmod.render_plot(functions, xmin, xmax, ymin, ymax, width, height))
+    return None
 
 
 _VAR_CLAUSE_RE = re.compile(r"\b(?:for|wrt|with respect to)\s+([a-zA-Z]\w*)\s*$", re.I)
@@ -245,49 +328,92 @@ _DIFF_RE = re.compile(r"^(?:derivative(?:\s+of)?|differentiate|diff)\b[:\s]*(.*)
 _INTEGRATE_RE = re.compile(r"^(?:integrate|integral(?:\s+of)?)\b[:\s]*(.*)$", re.I)
 _SIMPLIFY_RE = re.compile(r"^simplify\b[:\s]*(.*)$", re.I)
 _SOLVE_RE = re.compile(r"^solve\b[:\s]*(.*)$", re.I)
+_LIMIT_RE = re.compile(r"^limit(?:\s+of)?\b[:\s]*(.*)$", re.I)
 
 
-def run_query(text, args):
+def run_query(text, args, context=None):
     text = text.strip()
 
     m = _PLOT_RE.match(text)
     if m:
         exprs = _split_functions(m.group(1))
-        return run_plot(exprs, args.xmin, args.xmax, args.ymin, args.ymax, args.width, args.height)
+        return run_plot(
+            exprs, args.xmin, args.xmax, args.ymin, args.ymax, args.width, args.height, context=context
+        )
+
+    m = _LIMIT_RE.match(text)
+    if m:
+        expr, var, point = _split_limit_clause(m.group(1))
+        return run_limit(expr, var, point, context=context)
 
     m = _DDX_WRAPPED_RE.match(text) or _DDX_BARE_RE.match(text)
     if m:
-        return run_diff(m.group(2), m.group(1), 1)
+        return run_diff(m.group(2), m.group(1), 1, context=context)
 
     m = _DIFF_RE.match(text)
     if m:
         expr, var = _split_var_clause(m.group(1))
-        return run_diff(expr, var, 1)
+        return run_diff(expr, var, 1, context=context)
 
     m = _INTEGRATE_RE.match(text)
     if m:
         expr, var = _split_var_clause(m.group(1))
-        return run_integrate(expr, var)
+        return run_integrate(expr, var, context=context)
 
     m = _SIMPLIFY_RE.match(text)
     if m:
-        return run_simplify(m.group(1))
+        return run_simplify(m.group(1), context=context)
 
     m = _SOLVE_RE.match(text)
     if m:
         expr, var = _split_var_clause(m.group(1))
-        return run_solve(expr, var)
+        return run_solve(expr, var, context=context)
+
+    m = _CONVERT_PREFIX_RE.match(text)
+    if m:
+        split = _split_convert_text(m.group(1))
+        if split is None:
+            raise algebra.AlgebraError(f"expected '<value> <unit> to <unit>', got {m.group(1)!r}")
+        return run_convert(*split)
+
+    if _LEADING_NUMBER_RE.match(text):
+        split = _split_convert_text(text)
+        if split is not None:
+            return run_convert(*split)
 
     if "=" in text and "==" not in text and re.search(r"[a-zA-Z]", text):
         expr, var = _split_var_clause(text)
-        return run_solve(expr, var)
+        return run_solve(expr, var, context=context)
 
-    return run_eval(text)
+    return run_eval(text, context=context)
+
+
+def _setup_history():
+    if readline is None:
+        return
+    try:
+        readline.read_history_file(_HISTORY_FILE)
+    except OSError:
+        pass
+    readline.set_history_length(1000)
+    if hasattr(readline, "set_auto_history"):
+        # Python >= 3.13: input() no longer auto-records history by default, so we
+        # add each line ourselves in run_repl() instead -- make sure it's not doing
+        # both and duplicating entries.
+        readline.set_auto_history(False)
+    atexit.register(readline.write_history_file, _HISTORY_FILE)
+
+
+_ASSIGN_RE = re.compile(r"^([a-zA-Z_]\w*)\s*=\s*(?!=)(.+)$")
+_BINDABLE = (int, float, complex, sympy.Basic)
 
 
 def run_repl(parser):
     print("jodiecalc -- a Wolfram-Alpha style calculator. Type 'exit' or Ctrl-D to quit.")
+    print("Assign variables (x = 5), reuse them and the last result (ans) in later lines.")
+    _setup_history()
     default_args = parser.parse_args(["query"])
+    state = {}
     while True:
         try:
             line = input(">> ")
@@ -297,12 +423,28 @@ def run_repl(parser):
         line = line.strip()
         if not line:
             continue
+        if readline is not None:
+            readline.add_history(line)
         if line.lower() in ("exit", "quit"):
             return 0
+
+        m = _ASSIGN_RE.match(line)
         try:
-            run_query(line, default_args)
+            if m:
+                name, rhs = m.group(1), m.group(2)
+                value = algebra.do_eval(rhs, context=state)
+                print_result(value)
+                result = value
+            else:
+                result = run_query(line, default_args, context=state)
         except _ERRORS as e:
             print(f"error: {e}", file=sys.stderr)
+            continue
+
+        if m:
+            state[m.group(1)] = result
+        if isinstance(result, _BINDABLE):
+            state["ans"] = result
 
 
 def main(argv=None):
@@ -336,6 +478,10 @@ def main(argv=None):
             run_simplify(" ".join(args.expr))
         elif command == "solve":
             run_solve(" ".join(args.expr), args.var)
+        elif command == "limit":
+            run_limit(" ".join(args.expr), args.var, args.point, args.direction)
+        elif command == "convert":
+            run_convert(args.value, args.target)
         elif command == "plot":
             run_plot(args.expr, args.xmin, args.xmax, args.ymin, args.ymax, args.width, args.height)
     except _ERRORS as e:

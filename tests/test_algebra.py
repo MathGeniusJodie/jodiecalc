@@ -66,3 +66,41 @@ def test_resolve_var_multiple_symbols_requires_hint():
 def test_ln_alias():
     result = algebra.do_simplify("ln(exp(3))")
     assert result == sympy.Integer(3)
+
+
+def test_do_limit_basic():
+    result = algebra.do_limit("sin(x)/x", point="0")
+    assert result == sympy.Integer(1)
+
+
+def test_do_limit_direction_from_point_suffix():
+    result = algebra.do_limit("1/x", point="0+")
+    assert result == sympy.oo
+
+
+def test_do_limit_infinity_alias():
+    result = algebra.do_limit("1/x", point="oo")
+    assert result == sympy.Integer(0)
+
+
+def test_do_limit_requires_point():
+    with pytest.raises(algebra.AlgebraError):
+        algebra.do_limit("1/x")
+
+
+def test_context_substitution_leaves_working_var_alone():
+    # y is a known session value but x (the diff variable) must stay symbolic.
+    result = algebra.do_diff("x**2 * y", context={"y": sympy.Integer(10)})
+    assert result == sympy.sympify("20*x")
+
+
+def test_context_substitution_resolves_solve_variable_automatically():
+    # z is known; w is the only symbol left once z is folded in, so no --var needed.
+    sym, solutions = algebra.do_solve("z + w - 20", context={"z": sympy.Integer(50)})
+    assert sym.name == "w"
+    assert solutions == [sympy.Integer(-30)]
+
+
+def test_context_substitution_explicit_var_wins():
+    result = algebra.do_diff("x * y", var="x", context={"x": sympy.Integer(3), "y": sympy.Integer(7)})
+    assert result == sympy.Integer(7)

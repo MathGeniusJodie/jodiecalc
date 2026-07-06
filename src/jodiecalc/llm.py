@@ -38,6 +38,10 @@ _MODE_INSTRUCTIONS = {
                 "expression, using standard sympy syntax.",
     "solve": "Solve the equation for the requested variable. Print just the solution(s), "
              "one per line if there is more than one.",
+    "limit": "Compute the requested limit. Print just the resulting value (a number, "
+             "'oo', '-oo', or 'zoo' for complex/undefined infinity), using standard sympy syntax.",
+    "convert": "Convert the given quantity to the requested unit. Print just the resulting "
+               "numeric value followed by the unit name, e.g. '3.2 kilometer'.",
     "plot": "If the request is a single real-valued function of one variable, print ONLY "
             "that expression rewritten in standard sympy syntax, in terms of x (no equals "
             "sign, no code, nothing else). If it genuinely isn't expressible that way (e.g. "
