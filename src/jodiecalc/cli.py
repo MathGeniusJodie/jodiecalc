@@ -62,6 +62,8 @@ def build_parser():
     sp = sub.add_parser("integrate", aliases=["integral"], help="integrate an expression")
     sp.add_argument("expr", nargs="+")
     sp.add_argument("--var", default=None)
+    sp.add_argument("--lower", default=None, help="lower bound, for a definite integral")
+    sp.add_argument("--upper", default=None, help="upper bound, for a definite integral")
 
     sp = sub.add_parser("simplify", help="simplify an expression")
     sp.add_argument("expr", nargs="+")
@@ -98,15 +100,14 @@ def print_result(value):
         print(fastmath.format_number(value))
         return
     if isinstance(value, sympy.Basic):
-        s = sympy.sstr(value)
-        print(s)
+        print(sympy.pretty(value))
         if value.is_number:
             try:
                 approx = complex(value.evalf())
             except (TypeError, ValueError):
                 return
             approx_str = fastmath.format_number(approx.real if abs(approx.imag) < 1e-9 else approx)
-            if approx_str != s:
+            if approx_str != sympy.sstr(value):
                 print(f"~ {approx_str}")
         return
     print(value)
@@ -138,33 +139,39 @@ def _try_or_fallback(mode, text, compute, render=print_result, fallback_query=No
     return result
 
 
-def run_eval(text, context=None):
-    if not context:
+def run_eval(text, context=None, funcs=None):
+    if not context and not funcs:
         try:
             value = fastmath.evaluate(text)
             print(fastmath.format_number(value))
             return value
         except fastmath.FastMathError:
             pass
-    return _try_or_fallback("eval", text, lambda: algebra.do_eval(text, context=context))
+    return _try_or_fallback("eval", text, lambda: algebra.do_eval(text, context=context, funcs=funcs))
 
 
-def run_diff(text, var, order, context=None):
+def run_diff(text, var, order, context=None, funcs=None):
     return _try_or_fallback(
-        "diff", text, lambda: algebra.do_diff(text, var, order, context=context),
+        "diff", text, lambda: algebra.do_diff(text, var, order, context=context, funcs=funcs),
         fallback_query=_fallback_query(text, var, order),
     )
 
 
-def run_integrate(text, var, context=None):
+def run_integrate(text, var, context=None, funcs=None, lower=None, upper=None):
+    fallback_query = _fallback_query(text, var)
+    if lower is not None:
+        fallback_query = f"{fallback_query} from {lower} to {upper}"
     return _try_or_fallback(
-        "integrate", text, lambda: algebra.do_integrate(text, var, context=context),
-        fallback_query=_fallback_query(text, var),
+        "integrate", text,
+        lambda: algebra.do_integrate(text, var, context=context, funcs=funcs, lower=lower, upper=upper),
+        fallback_query=fallback_query,
     )
 
 
-def run_simplify(text, context=None):
-    return _try_or_fallback("simplify", text, lambda: algebra.do_simplify(text, context=context))
+def run_simplify(text, context=None, funcs=None):
+    return _try_or_fallback(
+        "simplify", text, lambda: algebra.do_simplify(text, context=context, funcs=funcs)
+    )
 
 
 def _render_solve(result):
@@ -173,17 +180,17 @@ def _render_solve(result):
     # relational operators are parsed instead of forced through Eq) it returns a single
     # Relational/And/Or describing the solution set -- not a list of discrete solutions.
     if not isinstance(solutions, (list, tuple)):
-        print(f"{sym}: {solutions}")
+        print(sympy.pretty(solutions) if isinstance(solutions, sympy.Basic) else f"{sym}: {solutions}")
     elif not solutions:
         print("No solution found.")
     else:
         for sol in solutions:
-            print(f"{sym} = {sol}")
+            print(sympy.pretty(sympy.Eq(sym, sol)) if isinstance(sol, sympy.Basic) else f"{sym} = {sol}")
 
 
-def run_solve(text, var, context=None):
+def run_solve(text, var, context=None, funcs=None):
     return _try_or_fallback(
-        "solve", text, lambda: algebra.do_solve(text, var, context=context),
+        "solve", text, lambda: algebra.do_solve(text, var, context=context, funcs=funcs),
         render=_render_solve, fallback_query=_fallback_query(text, var),
     )
 
@@ -198,13 +205,14 @@ def _split_limit_clause(s):
     return s.strip(), None, None
 
 
-def run_limit(text, var, point, direction=None, context=None):
+def run_limit(text, var, point, direction=None, context=None, funcs=None):
     if point is None:
         text, clause_var, point = _split_limit_clause(text)
         var = var or clause_var
     fallback_query = f"{text} as {var or 'x'} -> {point}" if point is not None else text
     return _try_or_fallback(
-        "limit", text, lambda: algebra.do_limit(text, var, point, direction, context=context),
+        "limit", text,
+        lambda: algebra.do_limit(text, var, point, direction, context=context, funcs=funcs),
         fallback_query=fallback_query,
     )
 
@@ -247,14 +255,16 @@ class _RenderedPlot(Exception):
         self.text = text
 
 
-def _prep_plot_expr(text, allow_full_render, context=None):
+def _prep_plot_expr(text, allow_full_render, context=None, funcs=None):
     try:
-        expr = algebra.to_sympy(text)
+        expr = algebra.to_sympy(text, funcs)
+        expr = algebra.substitute_functions(expr, funcs)
         expr = algebra.substitute_context(expr, context)
     except algebra.AlgebraError:
         rewritten = llm.fallback("plot", text)
         try:
-            expr = algebra.to_sympy(rewritten)
+            expr = algebra.to_sympy(rewritten, funcs)
+            expr = algebra.substitute_functions(expr, funcs)
             expr = algebra.substitute_context(expr, context)
         except algebra.AlgebraError:
             # Only trust the LLM's "I rendered it myself" escape hatch when this is the
@@ -277,11 +287,11 @@ def _prep_plot_expr(text, allow_full_render, context=None):
     return expr, x
 
 
-def run_plot(exprs, xmin, xmax, ymin, ymax, width, height, context=None):
+def run_plot(exprs, xmin, xmax, ymin, ymax, width, height, context=None, funcs=None):
     functions = []
     for e in exprs:
         try:
-            expr, x = _prep_plot_expr(e, allow_full_render=len(exprs) == 1, context=context)
+            expr, x = _prep_plot_expr(e, allow_full_render=len(exprs) == 1, context=context, funcs=funcs)
         except _RenderedPlot as rendered:
             print(rendered.text)
             return None
@@ -329,45 +339,55 @@ _INTEGRATE_RE = re.compile(r"^(?:integrate|integral(?:\s+of)?)\b[:\s]*(.*)$", re
 _SIMPLIFY_RE = re.compile(r"^simplify\b[:\s]*(.*)$", re.I)
 _SOLVE_RE = re.compile(r"^solve\b[:\s]*(.*)$", re.I)
 _LIMIT_RE = re.compile(r"^limit(?:\s+of)?\b[:\s]*(.*)$", re.I)
+_INTEGRATE_BOUNDS_RE = re.compile(r"\bfrom\s+(.+?)\s+to\s+(.+?)\s*$", re.I)
 
 
-def run_query(text, args, context=None):
+def _split_integrate_bounds(s):
+    m = _INTEGRATE_BOUNDS_RE.search(s)
+    if m:
+        return s[: m.start()].strip(), m.group(1).strip(), m.group(2).strip()
+    return s.strip(), None, None
+
+
+def run_query(text, args, context=None, funcs=None):
     text = text.strip()
 
     m = _PLOT_RE.match(text)
     if m:
         exprs = _split_functions(m.group(1))
         return run_plot(
-            exprs, args.xmin, args.xmax, args.ymin, args.ymax, args.width, args.height, context=context
+            exprs, args.xmin, args.xmax, args.ymin, args.ymax, args.width, args.height,
+            context=context, funcs=funcs,
         )
 
     m = _LIMIT_RE.match(text)
     if m:
         expr, var, point = _split_limit_clause(m.group(1))
-        return run_limit(expr, var, point, context=context)
+        return run_limit(expr, var, point, context=context, funcs=funcs)
 
     m = _DDX_WRAPPED_RE.match(text) or _DDX_BARE_RE.match(text)
     if m:
-        return run_diff(m.group(2), m.group(1), 1, context=context)
+        return run_diff(m.group(2), m.group(1), 1, context=context, funcs=funcs)
 
     m = _DIFF_RE.match(text)
     if m:
         expr, var = _split_var_clause(m.group(1))
-        return run_diff(expr, var, 1, context=context)
+        return run_diff(expr, var, 1, context=context, funcs=funcs)
 
     m = _INTEGRATE_RE.match(text)
     if m:
-        expr, var = _split_var_clause(m.group(1))
-        return run_integrate(expr, var, context=context)
+        expr, lower, upper = _split_integrate_bounds(m.group(1))
+        expr, var = _split_var_clause(expr)
+        return run_integrate(expr, var, context=context, funcs=funcs, lower=lower, upper=upper)
 
     m = _SIMPLIFY_RE.match(text)
     if m:
-        return run_simplify(m.group(1), context=context)
+        return run_simplify(m.group(1), context=context, funcs=funcs)
 
     m = _SOLVE_RE.match(text)
     if m:
         expr, var = _split_var_clause(m.group(1))
-        return run_solve(expr, var, context=context)
+        return run_solve(expr, var, context=context, funcs=funcs)
 
     m = _CONVERT_PREFIX_RE.match(text)
     if m:
@@ -383,9 +403,9 @@ def run_query(text, args, context=None):
 
     if "=" in text and "==" not in text and re.search(r"[a-zA-Z]", text):
         expr, var = _split_var_clause(text)
-        return run_solve(expr, var, context=context)
+        return run_solve(expr, var, context=context, funcs=funcs)
 
-    return run_eval(text, context=context)
+    return run_eval(text, context=context, funcs=funcs)
 
 
 def _setup_history():
@@ -405,15 +425,30 @@ def _setup_history():
 
 
 _ASSIGN_RE = re.compile(r"^([a-zA-Z_]\w*)\s*=\s*(?!=)(.+)$")
+_FUNC_DEF_RE = re.compile(r"^([a-zA-Z_]\w*)\(\s*([a-zA-Z_]\w*(?:\s*,\s*[a-zA-Z_]\w*)*)\s*\)\s*=\s*(?!=)(.+)$")
 _BINDABLE = (int, float, complex, sympy.Basic)
+
+
+def _split_statement_chain(line):
+    """A line of nothing but definitions/assignments joined by "," or "and" (e.g.
+    "f(x) = x^2, g(x) = x + 1" or "x = 5 and y = 3") is executed as separate
+    statements in order. Anything else -- notably `plot sin(x), cos(x)`, which
+    already means "two functions to one plot call" -- is left as a single line,
+    so this can't collide with commands that use "," internally themselves."""
+    parts = _split_functions(line)
+    if len(parts) > 1 and all(_ASSIGN_RE.match(p) or _FUNC_DEF_RE.match(p) for p in parts):
+        return parts
+    return [line]
 
 
 def run_repl(parser):
     print("jodiecalc -- a Wolfram-Alpha style calculator. Type 'exit' or Ctrl-D to quit.")
-    print("Assign variables (x = 5), reuse them and the last result (ans) in later lines.")
+    print("Assign variables (x = 5) or define functions (f(x) = x^2 + 1), chaining several")
+    print("with ',' or 'and'; reuse them and the last result (ans) in later lines.")
     _setup_history()
     default_args = parser.parse_args(["query"])
     state = {}
+    funcs = {}
     while True:
         try:
             line = input(">> ")
@@ -428,23 +463,31 @@ def run_repl(parser):
         if line.lower() in ("exit", "quit"):
             return 0
 
-        m = _ASSIGN_RE.match(line)
         try:
-            if m:
-                name, rhs = m.group(1), m.group(2)
-                value = algebra.do_eval(rhs, context=state)
-                print_result(value)
-                result = value
-            else:
-                result = run_query(line, default_args, context=state)
+            for stmt in _split_statement_chain(line):
+                stmt = stmt.strip()
+                mdef = _FUNC_DEF_RE.match(stmt)
+                massign = None if mdef else _ASSIGN_RE.match(stmt)
+                if mdef:
+                    name = mdef.group(1)
+                    params = [p.strip() for p in mdef.group(2).split(",")]
+                    body = algebra.do_define(mdef.group(3), params, context=state, funcs=funcs)
+                    funcs[name] = (params, body)
+                    head = sympy.Function(name)(*(sympy.Symbol(p) for p in params))
+                    print(sympy.pretty(sympy.Eq(head, body, evaluate=False)))
+                    continue
+                if massign:
+                    name, rhs = massign.group(1), massign.group(2)
+                    result = algebra.do_eval(rhs, context=state, funcs=funcs)
+                    print_result(result)
+                    state[name] = result
+                else:
+                    result = run_query(stmt, default_args, context=state, funcs=funcs)
+                if isinstance(result, _BINDABLE):
+                    state["ans"] = result
         except _ERRORS as e:
             print(f"error: {e}", file=sys.stderr)
             continue
-
-        if m:
-            state[m.group(1)] = result
-        if isinstance(result, _BINDABLE):
-            state["ans"] = result
 
 
 def main(argv=None):
@@ -473,7 +516,7 @@ def main(argv=None):
         elif command == "diff":
             run_diff(" ".join(args.expr), args.var, args.order)
         elif command == "integrate":
-            run_integrate(" ".join(args.expr), args.var)
+            run_integrate(" ".join(args.expr), args.var, lower=args.lower, upper=args.upper)
         elif command == "simplify":
             run_simplify(" ".join(args.expr))
         elif command == "solve":

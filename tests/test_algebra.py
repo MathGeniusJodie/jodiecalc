@@ -104,3 +104,55 @@ def test_context_substitution_resolves_solve_variable_automatically():
 def test_context_substitution_explicit_var_wins():
     result = algebra.do_diff("x * y", var="x", context={"x": sympy.Integer(3), "y": sympy.Integer(7)})
     assert result == sympy.Integer(7)
+
+
+def test_do_integrate_definite():
+    result = algebra.do_integrate("x**2", lower="0", upper="1")
+    assert result == sympy.Rational(1, 3)
+
+
+def test_do_integrate_definite_infinite_bound():
+    result = algebra.do_integrate("exp(-x)", lower="0", upper="oo")
+    assert result == sympy.Integer(1)
+
+
+def test_do_integrate_definite_requires_both_bounds():
+    with pytest.raises(algebra.AlgebraError):
+        algebra.do_integrate("x**2", lower="0")
+
+
+def test_do_define_and_call_function():
+    body = algebra.do_define("x**2 + 1", ["x"])
+    funcs = {"f": (["x"], body)}
+    assert algebra.do_eval("f(3)", funcs=funcs) == sympy.Integer(10)
+    assert algebra.do_diff("f(x)", funcs=funcs) == sympy.sympify("2*x")
+
+
+def test_do_define_multi_arg_function():
+    body = algebra.do_define("x**2 + y**2", ["x", "y"])
+    funcs = {"h": (["x", "y"], body)}
+    assert algebra.do_eval("h(3, 4)", funcs=funcs) == sympy.Integer(25)
+
+
+def test_do_define_can_reference_earlier_function():
+    fbody = algebra.do_define("x**2", ["x"])
+    funcs = {"f": (["x"], fbody)}
+    gbody = algebra.do_define("f(x) + 1", ["x"], funcs=funcs)
+    funcs["g"] = (["x"], gbody)
+    assert algebra.do_eval("g(3)", funcs=funcs) == sympy.Integer(10)
+
+
+def test_substitute_functions_wrong_arity_raises():
+    body = algebra.do_define("x**2", ["x"])
+    funcs = {"f": (["x"], body)}
+    with pytest.raises(algebra.AlgebraError):
+        algebra.do_eval("f(1, 2)", funcs=funcs)
+
+
+def test_do_solve_numeric_fallback_for_transcendental_equation():
+    # sympy.solve can't find a closed form for x = cos(x); nsolve should still
+    # land on the well-known root near 0.739 before this falls through to the LLM.
+    sym, solutions = algebra.do_solve("x - cos(x)")
+    assert sym.name == "x"
+    assert len(solutions) == 1
+    assert solutions[0] == pytest.approx(0.7390851332151607, abs=1e-8)
