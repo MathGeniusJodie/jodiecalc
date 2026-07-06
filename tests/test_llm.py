@@ -27,6 +27,15 @@ def test_run_code_blocks_import():
         llm._run_code("import os; print(os.getcwd())")
 
 
+def test_run_code_blocks_subclasses_introspection_escape():
+    # Removing __import__/open/getattr from builtins doesn't stop attribute
+    # introspection: this reaches subprocess.Popen/importlib.FileLoader/etc.
+    # without needing any of them. Every such gadget goes through a dunder
+    # name, which is what _sandbox_runner._check_code blocks.
+    with pytest.raises(llm.LLMError):
+        llm._run_code("print(().__class__.__bases__[0].__subclasses__())")
+
+
 def test_run_code_no_output_raises():
     with pytest.raises(llm.LLMError):
         llm._run_code("x = 1")

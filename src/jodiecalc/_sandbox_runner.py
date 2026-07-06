@@ -7,11 +7,21 @@ limits (set by the parent in llm.py before spawning this) bound the damage a bad
 generation can do, but a determined malicious payload could still find a way out
 of a plain restricted-builtins exec. Don't point this at untrusted input beyond
 "an LLM might hallucinate or write inefficient code."
+
+Removing builtins like `__import__`/`open`/`getattr` does NOT stop attribute
+introspection: `().__class__.__bases__[0].__subclasses__()` reaches live classes
+such as `subprocess.Popen` or `importlib.machinery.FileLoader` without importing
+anything or calling any removed builtin. Every such gadget goes through a dunder
+name (`__class__`, `__subclasses__`, `__bases__`, `__globals__`, `__mro__`, ...),
+so `_check_code` below blocks any dunder access in the source as a blunt but
+effective net against this whole class of escape. It's still not a hard
+boundary -- see the module docstring above.
 """
 from __future__ import annotations
 
 import builtins
 import math
+import re
 import sys
 
 import sympy
@@ -23,6 +33,22 @@ _SAFE_BUILTIN_NAMES = (
     "range", "print", "float", "int", "str", "list", "tuple", "dict", "set",
     "bool", "enumerate", "zip", "map", "filter", "sorted", "reversed", "pow",
 )
+
+_DUNDER_RE = re.compile(r"__\w+__")
+
+
+class SandboxViolation(Exception):
+    pass
+
+
+def _check_code(code):
+    m = _DUNDER_RE.search(code)
+    if m:
+        raise SandboxViolation(
+            f"generated code contains a forbidden dunder name ({m.group()!r}); "
+            "dunder attribute access is blocked to prevent sandbox escapes via "
+            "object introspection (e.g. ().__class__.__bases__[0].__subclasses__())"
+        )
 
 
 def _globals():
@@ -42,6 +68,11 @@ def _globals():
 
 def main():
     code = sys.stdin.read()
+    try:
+        _check_code(code)
+    except SandboxViolation as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(1)
     exec(compile(code, "<llm-fallback>", "exec"), _globals())
 
 

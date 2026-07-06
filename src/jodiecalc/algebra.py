@@ -48,19 +48,29 @@ def resolve_var(expr, var_hint=None):
 
 
 def do_simplify(text):
-    return sympy.simplify(to_sympy(text))
+    expr = to_sympy(text)
+    try:
+        return sympy.simplify(expr)
+    except Exception as e:
+        raise AlgebraError(str(e)) from e
 
 
 def do_diff(text, var=None, order=1):
     expr = to_sympy(text)
     sym = resolve_var(expr, var)
-    return sympy.diff(expr, sym, order)
+    try:
+        return sympy.diff(expr, sym, order)
+    except Exception as e:
+        raise AlgebraError(str(e)) from e
 
 
 def do_integrate(text, var=None):
     expr = to_sympy(text)
     sym = resolve_var(expr, var)
-    result = sympy.integrate(expr, sym)
+    try:
+        result = sympy.integrate(expr, sym)
+    except Exception as e:
+        raise AlgebraError(str(e)) from e
     if result.has(sympy.Integral):
         raise AlgebraError("sympy could not evaluate this integral in closed form")
     return result
@@ -82,10 +92,14 @@ def do_solve(text, var=None):
     sym = resolve_var(eq, var)
     try:
         solutions = sympy.solve(eq, sym)
-    except NotImplementedError as e:
+    except Exception as e:
         raise AlgebraError(str(e)) from e
     return sym, solutions
 
 
 def do_eval(text):
-    return sympy.simplify(to_sympy(text))
+    expr = to_sympy(text)
+    try:
+        return sympy.simplify(expr)
+    except Exception as e:
+        raise AlgebraError(str(e)) from e

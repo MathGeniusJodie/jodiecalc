@@ -90,59 +90,68 @@ def print_result(value):
     print(value)
 
 
+def _fallback_query(text, var=None, order=None):
+    """Fold a --var/--order hint into the text sent to the LLM fallback, so a
+    hint that was too much for the algebra layer isn't silently lost on the
+    way to the LLM."""
+    extra = []
+    if var:
+        extra.append(f"with respect to {var}")
+    if order and order != 1:
+        extra.append(f"(order {order})")
+    return f"{text} {' '.join(extra)}" if extra else text
+
+
+def _try_or_fallback(mode, text, compute, render=print_result, fallback_query=None):
+    try:
+        result = compute()
+    except algebra.AlgebraError:
+        print(llm.fallback(mode, text if fallback_query is None else fallback_query))
+        return
+    render(result)
+
+
 def run_eval(text):
     try:
         print(fastmath.format_number(fastmath.evaluate(text)))
         return
     except fastmath.FastMathError:
         pass
-    try:
-        print_result(algebra.do_eval(text))
-        return
-    except algebra.AlgebraError:
-        pass
-    print(llm.fallback("eval", text))
+    _try_or_fallback("eval", text, lambda: algebra.do_eval(text))
 
 
 def run_diff(text, var, order):
-    try:
-        print_result(algebra.do_diff(text, var, order))
-        return
-    except algebra.AlgebraError:
-        pass
-    print(llm.fallback("diff", text))
+    _try_or_fallback(
+        "diff", text, lambda: algebra.do_diff(text, var, order),
+        fallback_query=_fallback_query(text, var, order),
+    )
 
 
 def run_integrate(text, var):
-    try:
-        print_result(algebra.do_integrate(text, var))
-        return
-    except algebra.AlgebraError:
-        pass
-    print(llm.fallback("integrate", text))
+    _try_or_fallback(
+        "integrate", text, lambda: algebra.do_integrate(text, var),
+        fallback_query=_fallback_query(text, var),
+    )
 
 
 def run_simplify(text):
-    try:
-        print_result(algebra.do_simplify(text))
-        return
-    except algebra.AlgebraError:
-        pass
-    print(llm.fallback("simplify", text))
+    _try_or_fallback("simplify", text, lambda: algebra.do_simplify(text))
+
+
+def _render_solve(result):
+    sym, solutions = result
+    if not solutions:
+        print("No solution found.")
+    else:
+        for sol in solutions:
+            print(f"{sym} = {sol}")
 
 
 def run_solve(text, var):
-    try:
-        sym, solutions = algebra.do_solve(text, var)
-        if not solutions:
-            print("No solution found.")
-        else:
-            for sol in solutions:
-                print(f"{sym} = {sol}")
-        return
-    except algebra.AlgebraError:
-        pass
-    print(llm.fallback("solve", text))
+    _try_or_fallback(
+        "solve", text, lambda: algebra.do_solve(text, var),
+        render=_render_solve, fallback_query=_fallback_query(text, var),
+    )
 
 
 class _RenderedPlot(Exception):
