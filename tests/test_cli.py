@@ -83,6 +83,38 @@ def test_run_convert_incompatible_falls_back(monkeypatch, capsys):
     assert capsys.readouterr().out.strip() == "handled by llm"
 
 
+def test_run_query_solve_system_via_solve_prefix(capsys):
+    cli.run_query("solve x+y=3, x-y=1", cli.build_parser().parse_args(["query"]))
+    out = capsys.readouterr().out.strip().splitlines()
+    assert out == ["x = 2", "y = 1"]
+
+
+def test_run_query_solve_system_no_prefix(capsys):
+    cli.run_query("x+y=3, x-y=1", cli.build_parser().parse_args(["query"]))
+    out = capsys.readouterr().out.strip().splitlines()
+    assert out == ["x = 2", "y = 1"]
+
+
+def test_run_query_solve_system_with_for_clause(capsys):
+    cli.run_query("solve x+y=3 and x-y=1 for x and y", cli.build_parser().parse_args(["query"]))
+    out = capsys.readouterr().out.strip().splitlines()
+    assert out == ["x = 2", "y = 1"]
+
+
+def test_run_solve_system_does_not_use_llm_fallback(monkeypatch):
+    def fail_fallback(mode, query):
+        raise AssertionError("should not reach the LLM fallback")
+
+    monkeypatch.setattr(cli.llm, "fallback", fail_fallback)
+    cli.run_solve("x+y=3, x-y=1", None)
+
+
+def test_run_solve_single_equation_unaffected(capsys):
+    cli.run_solve("x^2 - 4 = 0", None)
+    out = capsys.readouterr().out.strip().splitlines()
+    assert out == ["x = -2", "x = 2"]
+
+
 def test_run_query_definite_integral_from_to(capsys):
     cli.run_query("integrate x^2 from 0 to 1", cli.build_parser().parse_args(["query"]))
     assert capsys.readouterr().out.strip().splitlines()[0] == "1/3"

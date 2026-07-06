@@ -68,9 +68,9 @@ def build_parser():
     sp = sub.add_parser("simplify", help="simplify an expression")
     sp.add_argument("expr", nargs="+")
 
-    sp = sub.add_parser("solve", help="solve an equation for a variable")
-    sp.add_argument("expr", nargs="+")
-    sp.add_argument("--var", default=None)
+    sp = sub.add_parser("solve", help="solve an equation, or comma-separated system, for one or more variables")
+    sp.add_argument("expr", nargs="+", help="e.g. 'x^2 - 4 = 0' or 'x+y=3, x-y=1'")
+    sp.add_argument("--var", default=None, help="variable(s) to solve for, e.g. 'x' or 'x, y'")
 
     sp = sub.add_parser("limit", help="compute a limit")
     sp.add_argument("expr", nargs="+")
@@ -188,7 +188,37 @@ def _render_solve(result):
             print(sympy.pretty(sympy.Eq(sym, sol)) if isinstance(sol, sympy.Basic) else f"{sym} = {sol}")
 
 
+def _render_solve_system(result):
+    syms, solutions = result
+    if not solutions:
+        print("No solution found.")
+        return
+    multi = len(solutions) > 1
+    for i, sol in enumerate(solutions):
+        if multi:
+            print(f"Solution {i + 1}:")
+        for sym in syms:
+            print(sympy.pretty(sympy.Eq(sym, sol.get(sym, sym))))
+
+
+_VAR_NAME_SPLIT_RE = re.compile(r"\s*,\s*|\s+and\s+|\s+", re.I)
+
+
+def _parse_var_names(var):
+    if not var:
+        return None
+    return [v for v in _VAR_NAME_SPLIT_RE.split(var.strip()) if v]
+
+
 def run_solve(text, var, context=None, funcs=None):
+    parts = _split_functions(text)
+    if len(parts) > 1:
+        return _try_or_fallback(
+            "solve", text,
+            lambda: algebra.do_solve_system(parts, _parse_var_names(var), context=context, funcs=funcs),
+            render=_render_solve_system,
+            fallback_query=f"{text} for {var}" if var else text,
+        )
     return _try_or_fallback(
         "solve", text, lambda: algebra.do_solve(text, var, context=context, funcs=funcs),
         render=_render_solve, fallback_query=_fallback_query(text, var),
@@ -310,6 +340,20 @@ def _split_var_clause(s):
     return s.strip(), None
 
 
+# Same as _VAR_CLAUSE_RE but for solve, where "for x, y" / "for x and y" naming a
+# whole system's unknowns is meaningful (diff/integrate/limit only ever take one).
+_MULTI_VAR_CLAUSE_RE = re.compile(
+    r"\b(?:for|wrt|with respect to)\s+([a-zA-Z]\w*(?:\s*(?:,|and)\s*[a-zA-Z]\w*)*)\s*$", re.I
+)
+
+
+def _split_solve_var_clause(s):
+    m = _MULTI_VAR_CLAUSE_RE.search(s)
+    if m:
+        return s[: m.start()].strip(), m.group(1)
+    return s.strip(), None
+
+
 def _split_functions(s):
     parts, depth, cur = [], 0, ""
     for tok in re.split(r"(\(|\)|,|\band\b)", s, flags=re.I):
@@ -386,7 +430,7 @@ def run_query(text, args, context=None, funcs=None):
 
     m = _SOLVE_RE.match(text)
     if m:
-        expr, var = _split_var_clause(m.group(1))
+        expr, var = _split_solve_var_clause(m.group(1))
         return run_solve(expr, var, context=context, funcs=funcs)
 
     m = _CONVERT_PREFIX_RE.match(text)
@@ -402,7 +446,7 @@ def run_query(text, args, context=None, funcs=None):
             return run_convert(*split)
 
     if "=" in text and "==" not in text and re.search(r"[a-zA-Z]", text):
-        expr, var = _split_var_clause(text)
+        expr, var = _split_solve_var_clause(text)
         return run_solve(expr, var, context=context, funcs=funcs)
 
     return run_eval(text, context=context, funcs=funcs)

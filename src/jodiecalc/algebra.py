@@ -11,8 +11,8 @@ from sympy.parsing.sympy_parser import (
 
 __all__ = [
     "AlgebraError", "to_sympy", "resolve_var", "substitute_context", "substitute_functions",
-    "resolve_working_var", "do_simplify", "do_diff", "do_integrate", "do_solve", "do_eval",
-    "do_limit", "do_define",
+    "resolve_working_var", "do_simplify", "do_diff", "do_integrate", "do_solve",
+    "do_solve_system", "do_eval", "do_limit", "do_define",
 ]
 
 _TRANSFORMATIONS = standard_transformations + (implicit_multiplication_application, convert_xor)
@@ -226,6 +226,34 @@ def do_solve(text, var=None, context=None, funcs=None):
             raise AlgebraError(str(e)) from e
         solutions = numeric
     return sym, solutions
+
+
+def do_solve_system(texts, var_names=None, context=None, funcs=None):
+    """Solve a system of simultaneous equations, e.g. ["x+y=3", "x-y=1"].
+
+    Mirrors do_solve's variable-resolution rules but across the whole system at
+    once: an explicit list of variable names always wins; otherwise session
+    context is folded into every equation first, and whatever free symbols
+    remain across the system are the ones solved for.
+    """
+    eqs = [_parse_equation(t, funcs) for t in texts]
+    if var_names:
+        syms = [sympy.Symbol(v) for v in var_names]
+        eqs = [substitute_context(eq, context, protect=set(var_names)) for eq in eqs]
+    else:
+        if context:
+            eqs = [substitute_context(eq, context) for eq in eqs]
+        free = set()
+        for eq in eqs:
+            free |= eq.free_symbols
+        syms = sorted(free, key=lambda s: s.name)
+    if not syms:
+        raise AlgebraError("no variables to solve for")
+    try:
+        solutions = sympy.solve(eqs, syms, dict=True)
+    except Exception as e:
+        raise AlgebraError(str(e)) from e
+    return syms, solutions
 
 
 def do_eval(text, context=None, funcs=None):

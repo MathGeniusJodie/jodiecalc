@@ -149,6 +149,36 @@ def test_substitute_functions_wrong_arity_raises():
         algebra.do_eval("f(1, 2)", funcs=funcs)
 
 
+def test_do_solve_system_basic():
+    syms, solutions = algebra.do_solve_system(["x+y=3", "x-y=1"])
+    assert {s.name for s in syms} == {"x", "y"}
+    assert solutions == [{sympy.Symbol("x"): sympy.Integer(2), sympy.Symbol("y"): sympy.Integer(1)}]
+
+
+def test_do_solve_system_explicit_var_names():
+    syms, solutions = algebra.do_solve_system(["x+y=3", "x-y=1"], var_names=["x", "y"])
+    assert [s.name for s in syms] == ["x", "y"]
+    assert solutions == [{sympy.Symbol("x"): sympy.Integer(2), sympy.Symbol("y"): sympy.Integer(1)}]
+
+
+def test_do_solve_system_multiple_branches():
+    syms, solutions = algebra.do_solve_system(["x^2+y^2=25", "y=x+1"])
+    assert len(solutions) == 2
+
+
+def test_do_solve_system_no_solution():
+    _, solutions = algebra.do_solve_system(["x+y=1", "x+y=2"])
+    assert solutions == []
+
+
+def test_do_solve_system_context_substitution():
+    syms, solutions = algebra.do_solve_system(
+        ["x+y=z", "x-y=1"], context={"z": sympy.Integer(10)}
+    )
+    assert {s.name for s in syms} == {"x", "y"}
+    assert solutions == [{sympy.Symbol("x"): sympy.Rational(11, 2), sympy.Symbol("y"): sympy.Rational(9, 2)}]
+
+
 def test_do_solve_numeric_fallback_for_transcendental_equation():
     # sympy.solve can't find a closed form for x = cos(x); nsolve should still
     # land on the well-known root near 0.739 before this falls through to the LLM.
