@@ -76,15 +76,22 @@ def do_integrate(text, var=None):
     return result
 
 
+# Longer operators first so e.g. "<=" is matched whole, not split on the "=" inside it.
+_RELATIONAL_OPS = (
+    ("==", sympy.Eq), ("!=", sympy.Ne),
+    ("<=", sympy.Le), (">=", sympy.Ge),
+    ("<", sympy.Lt), (">", sympy.Gt),
+    ("=", sympy.Eq),
+)
+
+
 def _parse_equation(text):
     text = text.strip()
-    if "==" in text:
-        lhs, rhs = text.split("==", 1)
-    elif "=" in text:
-        lhs, rhs = text.split("=", 1)
-    else:
-        lhs, rhs = text, "0"
-    return sympy.Eq(to_sympy(lhs), to_sympy(rhs))
+    for op, rel in _RELATIONAL_OPS:
+        if op in text:
+            lhs, rhs = text.split(op, 1)
+            return rel(to_sympy(lhs), to_sympy(rhs))
+    return sympy.Eq(to_sympy(text), to_sympy("0"))
 
 
 def do_solve(text, var=None):
@@ -98,8 +105,4 @@ def do_solve(text, var=None):
 
 
 def do_eval(text):
-    expr = to_sympy(text)
-    try:
-        return sympy.simplify(expr)
-    except Exception as e:
-        raise AlgebraError(str(e)) from e
+    return do_simplify(text)

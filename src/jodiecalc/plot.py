@@ -133,7 +133,9 @@ def _sample(expr, symbol, xmin, xmax, samples):
         x = xmin + (xmax - xmin) * i / (samples - 1)
         try:
             y = f(x)
-        except (ValueError, ZeroDivisionError, OverflowError, TypeError):
+        except (ValueError, ZeroDivisionError, OverflowError, TypeError, NameError):
+            # NameError covers sympy functions lambdify's "math" module doesn't know
+            # (e.g. LambertW, zeta, Ei) -- treat them as unsampleable rather than crashing.
             xs.append(x)
             ys.append(None)
             continue

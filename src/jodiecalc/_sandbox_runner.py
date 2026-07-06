@@ -36,6 +36,15 @@ _SAFE_BUILTIN_NAMES = (
 
 _DUNDER_RE = re.compile(r"__\w+__")
 
+# sympy/math/plot are already present in the exec globals below, so these imports are
+# always no-ops; the model (told this in the system prompt) sometimes writes them out of
+# habit anyway. Strip them rather than let them crash with "ImportError: __import__ not
+# found", since __builtins__ here deliberately has no import capability.
+_HARMLESS_IMPORT_RE = re.compile(
+    r"^[ \t]*(?:import\s+(?:sympy|math)|from\s+(?:sympy|math)\s+import\s+\*)[ \t]*$",
+    re.MULTILINE,
+)
+
 
 class SandboxViolation(Exception):
     pass
@@ -67,7 +76,7 @@ def _globals():
 
 
 def main():
-    code = sys.stdin.read()
+    code = _HARMLESS_IMPORT_RE.sub("", sys.stdin.read())
     try:
         _check_code(code)
     except SandboxViolation as e:

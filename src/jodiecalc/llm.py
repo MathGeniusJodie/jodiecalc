@@ -49,10 +49,12 @@ _SYSTEM_PROMPT = (
     "You are a backend for a calculator CLI. You will be given a math request. "
     "Respond with a single Python 3 code block that uses the sympy library to compute the "
     "answer. The code must print exactly one thing: the final answer, via print(...). Do not "
-    "print any explanation, working, or extra text, and do not use input(). sympy is already "
-    "imported as `sympy` and all of its public names (Symbol, diff, integrate, solve, sin, cos, "
-    "pi, ...) are already available directly in the global namespace, so plain "
-    "`from sympy import *` style code will work with no import statement needed. A `plot` "
+    "print any explanation, working, or extra text, and do not use input(). Do not write ANY "
+    "import statements -- the sandbox this code runs in has no import capability at all, so "
+    "`import sympy`, `from sympy import *`, etc. will make your code fail outright. sympy is "
+    "already imported as `sympy` and all of its public names (Symbol, diff, integrate, solve, "
+    "sin, cos, pi, ...) are already available directly in the global namespace with no import "
+    "needed. A `plot` "
     "module is also available, exposing `plot.render_plot(functions, xmin, xmax, ymin=None, "
     "ymax=None, width=None, height=None)`, which renders a braille-dot terminal plot and "
     "returns it as a string; `functions` is a list of `(label: str, sympy_expr, sympy_symbol)` "
@@ -142,7 +144,15 @@ def _run_code(code):
     except subprocess.TimeoutExpired as e:
         raise LLMError("generated code timed out") from e
     if proc.returncode != 0:
-        detail = proc.stderr.strip() or f"exit code {proc.returncode}"
+        stderr = proc.stderr.strip()
+        if stderr:
+            # Full traceback goes to stderr for anyone debugging (same channel the
+            # generated code is echoed to); the exception itself stays short so it
+            # doesn't dump internal file paths and frozen-runpy frames at the user.
+            print(stderr, file=sys.stderr)
+            detail = stderr.splitlines()[-1]
+        else:
+            detail = f"exit code {proc.returncode}"
         raise LLMError(f"generated code failed: {detail}")
     result = proc.stdout.strip()
     if not result:

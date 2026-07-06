@@ -29,6 +29,17 @@ _TOKEN_RE = re.compile(
 
 CONSTANTS = {"pi": math.pi, "e": math.e, "tau": math.tau, "inf": math.inf, "nan": math.nan}
 
+
+def _fact(val):
+    """Factorial, extended to non-integers via the gamma function (same as the postfix ``!``)."""
+    if isinstance(val, int) or (isinstance(val, float) and val.is_integer()):
+        n = int(val)
+        if n < 0:
+            raise FastMathError("factorial of a negative number")
+        return math.factorial(n)
+    return math.gamma(val + 1)
+
+
 _FUNCS1 = {
     "sin": math.sin, "cos": math.cos, "tan": math.tan,
     "asin": math.asin, "acos": math.acos, "atan": math.atan,
@@ -37,7 +48,7 @@ _FUNCS1 = {
     "sqrt": math.sqrt, "exp": math.exp,
     "ln": math.log, "log10": math.log10, "log2": math.log2,
     "abs": abs, "floor": math.floor, "ceil": math.ceil, "round": round,
-    "factorial": math.factorial, "gamma": math.gamma,
+    "factorial": _fact, "gamma": math.gamma,
     "degrees": math.degrees, "radians": math.radians,
     "sign": lambda x: float((x > 0) - (x < 0)),
     "cbrt": lambda x: math.copysign(abs(x) ** (1 / 3), x),
@@ -78,15 +89,6 @@ def _tokenize(text):
             raise FastMathError(f"unsupported character {m.group()!r}")
         tokens.append((kind, m.group()))
     return tokens
-
-
-def _fact(val):
-    if isinstance(val, int) or (isinstance(val, float) and val.is_integer()):
-        n = int(val)
-        if n < 0:
-            raise FastMathError("factorial of a negative number")
-        return math.factorial(n)
-    return math.gamma(val + 1)
 
 
 class _Parser:

@@ -140,7 +140,12 @@ def run_simplify(text):
 
 def _render_solve(result):
     sym, solutions = result
-    if not solutions:
+    # sympy.solve returns a plain list for equalities, but for inequalities (now that
+    # relational operators are parsed instead of forced through Eq) it returns a single
+    # Relational/And/Or describing the solution set -- not a list of discrete solutions.
+    if not isinstance(solutions, (list, tuple)):
+        print(f"{sym}: {solutions}")
+    elif not solutions:
         print("No solution found.")
     else:
         for sol in solutions:
@@ -162,7 +167,7 @@ class _RenderedPlot(Exception):
         self.text = text
 
 
-def _prep_plot_expr(text):
+def _prep_plot_expr(text, allow_full_render):
     try:
         expr = algebra.to_sympy(text)
     except algebra.AlgebraError:
@@ -170,7 +175,14 @@ def _prep_plot_expr(text):
         try:
             expr = algebra.to_sympy(rewritten)
         except algebra.AlgebraError:
-            raise _RenderedPlot(rewritten) from None
+            # Only trust the LLM's "I rendered it myself" escape hatch when this is the
+            # only function in the request -- otherwise it silently discards whatever
+            # sibling functions already parsed fine (see run_plot below).
+            if allow_full_render:
+                raise _RenderedPlot(rewritten) from None
+            raise algebra.AlgebraError(
+                f"{text!r} could not be turned into a plottable single-variable function"
+            ) from None
     free = sorted(expr.free_symbols, key=lambda s: s.name)
     if len(free) > 1:
         names = ", ".join(s.name for s in free)
@@ -187,7 +199,7 @@ def run_plot(exprs, xmin, xmax, ymin, ymax, width, height):
     functions = []
     for e in exprs:
         try:
-            expr, x = _prep_plot_expr(e)
+            expr, x = _prep_plot_expr(e, allow_full_render=len(exprs) == 1)
         except _RenderedPlot as rendered:
             print(rendered.text)
             return
@@ -300,7 +312,7 @@ def main(argv=None):
     if not argv:
         return run_repl(parser)
 
-    if argv[0] not in _KNOWN_COMMANDS:
+    if argv[0] not in _KNOWN_COMMANDS and argv[0] not in ("-h", "--help"):
         argv = ["query", *argv]
 
     args = parser.parse_args(argv)
