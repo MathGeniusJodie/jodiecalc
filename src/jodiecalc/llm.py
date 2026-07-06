@@ -1,31 +1,26 @@
 """OpenRouter LLM fallback for when sympy can't handle a request.
 
 The model is asked to write a short sympy-based Python snippet that prints just the
-answer; we show that code to the user, then (with confirmation) execute it in a
-restricted namespace and capture stdout.
+answer; we print that code for transparency, then run it in a subprocess sandbox
+(see _sandbox_runner.py) and capture stdout.
 """
 from __future__ import annotations
 
-import builtins
-import contextlib
-import io
 import json
-import math
 import os
 import re
-import signal
+import resource
+import subprocess
 import sys
 import urllib.error
 import urllib.request
-
-import sympy
 
 __all__ = ["LLMError", "fallback"]
 
 _OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 _MODEL = "@preset/cheap"
 _REQUEST_TIMEOUT = 30
-_EXEC_TIMEOUT = 10
+_EXEC_TIMEOUT = 10  # seconds, both wall-clock (subprocess) and CPU (rlimit)
 
 
 class LLMError(Exception):
@@ -43,9 +38,11 @@ _MODE_INSTRUCTIONS = {
                 "expression, using standard sympy syntax.",
     "solve": "Solve the equation for the requested variable. Print just the solution(s), "
              "one per line if there is more than one.",
-    "plot": "Rewrite the requested function as a single-variable real-valued expression in "
-            "terms of x, using standard sympy syntax (e.g. sin(x), x**2, exp(-x**2)). Print "
-            "just that expression on one line, with no equals sign and no extra text.",
+    "plot": "If the request is a single real-valued function of one variable, print ONLY "
+            "that expression rewritten in standard sympy syntax, in terms of x (no equals "
+            "sign, no code, nothing else). If it genuinely isn't expressible that way (e.g. "
+            "more than one function, or a relation that isn't of the form y = f(x)), instead "
+            "call plot.render_plot(...) yourself and print its returned string.",
 }
 
 _SYSTEM_PROMPT = (
@@ -55,7 +52,12 @@ _SYSTEM_PROMPT = (
     "print any explanation, working, or extra text, and do not use input(). sympy is already "
     "imported as `sympy` and all of its public names (Symbol, diff, integrate, solve, sin, cos, "
     "pi, ...) are already available directly in the global namespace, so plain "
-    "`from sympy import *` style code will work with no import statement needed."
+    "`from sympy import *` style code will work with no import statement needed. A `plot` "
+    "module is also available, exposing `plot.render_plot(functions, xmin, xmax, ymin=None, "
+    "ymax=None, width=None, height=None)`, which renders a braille-dot terminal plot and "
+    "returns it as a string; `functions` is a list of `(label: str, sympy_expr, sympy_symbol)` "
+    "tuples. Use it (and print its return value) if producing a plot is the best way to answer "
+    "the request."
 )
 
 
@@ -102,69 +104,56 @@ def _request_code(mode, query):
     return _extract_code(content)
 
 
-_SAFE_BUILTIN_NAMES = (
-    "True", "False", "None", "abs", "round", "min", "max", "sum", "len",
-    "range", "print", "float", "int", "str", "list", "tuple", "dict", "set",
-    "bool", "enumerate", "zip", "map", "filter", "sorted", "reversed", "pow",
-)
-_SAFE_BUILTINS = {name: getattr(builtins, name) for name in _SAFE_BUILTIN_NAMES}
-
-
-def _build_exec_globals():
-    g = {"__builtins__": _SAFE_BUILTINS, "math": math, "sympy": sympy}
-    for name in dir(sympy):
-        if not name.startswith("_"):
-            g[name] = getattr(sympy, name)
-    return g
-
-
-class _Timeout(Exception):
-    pass
-
-
-@contextlib.contextmanager
-def _time_limit(seconds):
-    def handler(signum, frame):
-        raise _Timeout("generated code timed out")
-
-    old = signal.signal(signal.SIGALRM, handler)
-    signal.alarm(seconds)
+def _limit_resources():
+    # Best-effort: some environments (containers, restricted uids) won't allow
+    # lowering these further, which is fine -- this is a vague sandbox, not a hard
+    # boundary, so we just skip a limit that can't be set rather than failing closed.
     try:
-        yield
-    finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, old)
-
-
-def _run_code(code, timeout=_EXEC_TIMEOUT):
-    out = io.StringIO()
-    g = _build_exec_globals()
+        resource.setrlimit(resource.RLIMIT_CPU, (_EXEC_TIMEOUT, _EXEC_TIMEOUT))
+    except (ValueError, OSError):
+        pass
     try:
-        with _time_limit(timeout), contextlib.redirect_stdout(out):
-            exec(compile(code, "<llm-fallback>", "exec"), g)
-    except _Timeout as e:
-        raise LLMError(str(e)) from e
-    except Exception as e:
-        raise LLMError(f"generated code raised {type(e).__name__}: {e}") from e
-    result = out.getvalue().strip()
+        resource.setrlimit(resource.RLIMIT_NPROC, (0, 0))
+    except (ValueError, OSError):
+        pass
+
+
+def _sandbox_env():
+    # Deliberately minimal so the generated code has nothing to leak: no
+    # OPENROUTER_API_KEY or other ambient secrets, just enough to start Python.
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    home = os.environ.get("HOME")
+    if home:
+        env["HOME"] = home
+    return env
+
+
+def _run_code(code):
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-I", "-m", "jodiecalc._sandbox_runner"],
+            input=code,
+            capture_output=True,
+            text=True,
+            timeout=_EXEC_TIMEOUT,
+            env=_sandbox_env(),
+            preexec_fn=_limit_resources,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise LLMError("generated code timed out") from e
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or f"exit code {proc.returncode}"
+        raise LLMError(f"generated code failed: {detail}")
+    result = proc.stdout.strip()
     if not result:
         raise LLMError("generated code produced no output")
     return result
 
 
-def fallback(mode, query, auto_confirm=False):
-    """Ask the LLM for sympy code, optionally confirm, execute it, return captured stdout."""
+def fallback(mode, query):
+    """Ask the LLM for sympy code, run it in a sandboxed subprocess, return captured stdout."""
     code = _request_code(mode, query)
     print("--- LLM fallback (openrouter, @preset/cheap) generated: ---", file=sys.stderr)
     print(code, file=sys.stderr)
     print("-------------------------------------------------------------", file=sys.stderr)
-    if not auto_confirm:
-        if not sys.stdin.isatty():
-            raise LLMError(
-                "refusing to execute LLM-generated code in non-interactive mode; "
-                "re-run with --yes to allow it"
-            )
-        reply = input("Execute this code? [y/N] ").strip().lower()
-        if reply not in ("y", "yes"):
-            raise LLMError("execution declined")
     return _run_code(code)
