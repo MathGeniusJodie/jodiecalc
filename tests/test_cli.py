@@ -67,8 +67,6 @@ def test_run_query_repl_assignment_and_ans(monkeypatch, capsys):
 
     cli.run_repl(cli.build_parser())
     out = capsys.readouterr().out.strip().splitlines()
-
-    # banner lines, then one result per input line before "exit"
     assert out[-3:] == ["5", "8", "16"]
 
 
@@ -121,7 +119,6 @@ def test_run_query_definite_integral_from_to(capsys):
 
 
 def test_run_query_definite_integral_with_var_clause(capsys):
-    # "for x" picks the integration variable; "y" is left as a free symbol in the result.
     args = cli.build_parser().parse_args(["query"])
     cli.run_query("integrate x*y for x from 0 to 1", args)
     out = capsys.readouterr().out.strip()
@@ -159,8 +156,6 @@ def test_run_repl_chained_assignments_with_and(monkeypatch, capsys):
 
 
 def test_run_repl_multi_function_plot_not_split_by_chain_detection(monkeypatch, capsys):
-    # "plot sin(x), cos(x)" must stay a single statement -- it's not a chain of
-    # definitions/assignments, it's one plot call with two functions.
     lines = iter(["plot sin(x), cos(x)", "exit"])
     monkeypatch.setattr("builtins.input", lambda prompt="": next(lines))
     monkeypatch.setattr(cli, "_setup_history", lambda: None)

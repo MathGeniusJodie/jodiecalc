@@ -13,8 +13,6 @@ def test_run_code_has_sympy_names():
 
 
 def test_run_code_plot_module_not_shadowed_by_sympy_plot():
-    # sympy itself exports a top-level `plot` (matplotlib plotting); our own
-    # plot module must win so plot.render_plot is reachable, not sympy's plot().
     out = llm._run_code(
         "x = Symbol('x')\n"
         "print(plot.render_plot([('sin(x)', sin(x), x)], -6, 6, width=10, height=4))"
@@ -28,10 +26,6 @@ def test_run_code_blocks_import():
 
 
 def test_run_code_blocks_subclasses_introspection_escape():
-    # Removing __import__/open/getattr from builtins doesn't stop attribute
-    # introspection: this reaches subprocess.Popen/importlib.FileLoader/etc.
-    # without needing any of them. Every such gadget goes through a dunder
-    # name, which is what _sandbox_runner._check_code blocks.
     with pytest.raises(llm.LLMError):
         llm._run_code("print(().__class__.__bases__[0].__subclasses__())")
 

@@ -33,8 +33,7 @@ class UnitError(Exception):
 
 
 def _fix_keywords(text):
-    # "in" (inches) is a Python keyword; sympy's parser compiles the token stream
-    # through Python's own parser, so a bare "in" identifier is a SyntaxError.
+    # "in" (inches) is a Python keyword that breaks sympy's parser.
     return re.sub(r"\bin\b", "inch", text, flags=re.I)
 
 
@@ -98,8 +97,7 @@ def convert(value_text, target_text):
     converted = convert_to(value_expr, target_expr)
     ratio = sympy.simplify(converted / target_expr)
     if not ratio.is_number:
-        # convert_to() silently no-ops on incompatible dimensions instead of
-        # raising, so mismatches have to be caught by checking the leftover ratio.
+        # convert_to() returns incompatible dimensions unchanged instead of raising.
         dv = SI.get_dimensional_expr(value_expr)
         dt = SI.get_dimensional_expr(target_expr)
         raise UnitError(f"can't convert {value_text!r} ({dv}) to {target_text!r} ({dt}): incompatible units")

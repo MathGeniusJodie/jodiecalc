@@ -8,9 +8,6 @@ import sympy
 
 __all__ = ["PlotError", "render_plot"]
 
-# Categorical order (blue, aqua, yellow, green, violet, red, magenta, orange) and
-# muted axis gray, taken from the dataviz skill's validated dark-surface palette
-# (CVD-safe fixed order; terminals are dark-background far more often than not).
 _PALETTE = (
     (57, 135, 229),
     (25, 158, 112),
@@ -52,7 +49,6 @@ def _ansi(rgb):
     r, g, b = rgb
     return f"\x1b[38;2;{r};{g};{b}m"
 
-# Braille cell = 2 (wide) x 4 (tall) dots; bit for (row, col) within the cell.
 _DOT_BITS = (
     (0x01, 0x08),
     (0x02, 0x10),
@@ -72,9 +68,6 @@ class _Canvas:
         self.wp = width_chars * 2
         self.hp = height_chars * 4
         self.grid = [[0] * width_chars for _ in range(height_chars)]
-        # Curve colors accumulate per cell (one entry per distinct curve, for
-        # blending); axis dots are tracked separately so they stay recessive
-        # and never get pulled into a curve blend.
         self.curve_colors = [[[] for _ in range(width_chars)] for _ in range(height_chars)]
         self.axis_color = [[None] * width_chars for _ in range(height_chars)]
 
@@ -125,8 +118,7 @@ def _sample(expr, symbol, xmin, xmax, samples):
         try:
             y = f(x)
         except (ValueError, ZeroDivisionError, OverflowError, TypeError, NameError):
-            # NameError covers sympy functions lambdify's "math" module doesn't know
-            # (e.g. LambertW, zeta, Ei) -- treat them as unsampleable rather than crashing.
+            # lambdify raises NameError for sympy functions missing from the math module.
             xs.append(x)
             ys.append(None)
             continue
@@ -199,8 +191,7 @@ def render_plot(functions, xmin, xmax, ymin=None, ymax=None, width=None, height=
                 prev_row = None
                 continue
             row = y_to_row(y)
-            # A jump spanning most of the plot height is almost always a pole
-            # (e.g. tan(x)), not a real near-vertical curve; don't bridge it.
+            # Avoid bridging asymptotic jumps across poles (e.g. tan(x)).
             if prev_row is not None and abs(row - prev_row) < canvas.hp * 0.5:
                 canvas.vline(px, prev_row, row, color)
             else:

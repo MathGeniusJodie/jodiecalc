@@ -36,10 +36,7 @@ _SAFE_BUILTIN_NAMES = (
 
 _DUNDER_RE = re.compile(r"__\w+__")
 
-# sympy/math/plot are already present in the exec globals below, so these imports are
-# always no-ops; the model (told this in the system prompt) sometimes writes them out of
-# habit anyway. Strip them rather than let them crash with "ImportError: __import__ not
-# found", since __builtins__ here deliberately has no import capability.
+# Sandbox builtins lack __import__; harmless imports crash if not stripped.
 _HARMLESS_IMPORT_RE = re.compile(
     r"^[ \t]*(?:import\s+(?:sympy|math)|from\s+(?:sympy|math)\s+import\s+\*)[ \t]*$",
     re.MULTILINE,
@@ -69,8 +66,7 @@ def _globals():
     for name in dir(sympy):
         if not name.startswith("_"):
             g[name] = getattr(sympy, name)
-    # sympy itself exports a top-level `plot` (its matplotlib plotting function);
-    # ours must win since that's the name documented to the LLM.
+    # Sympy exports a top-level plot function that would otherwise shadow our module.
     g["plot"] = plot
     return g
 

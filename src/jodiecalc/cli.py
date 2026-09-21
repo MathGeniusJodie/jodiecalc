@@ -23,7 +23,7 @@ from . import units as unitsmod
 
 try:
     import readline
-except ImportError:  # not available on some platforms (e.g. stock Windows Python)
+except ImportError:
     readline = None
 
 _ERRORS = (algebra.AlgebraError, fastmath.FastMathError, llm.LLMError, plotmod.PlotError, unitsmod.UnitError)
@@ -176,9 +176,6 @@ def run_simplify(text, context=None, funcs=None):
 
 def _render_solve(result):
     sym, solutions = result
-    # sympy.solve returns a plain list for equalities, but for inequalities (now that
-    # relational operators are parsed instead of forced through Eq) it returns a single
-    # Relational/And/Or describing the solution set -- not a list of discrete solutions.
     if not isinstance(solutions, (list, tuple)):
         print(sympy.pretty(solutions) if isinstance(solutions, sympy.Basic) else f"{sym}: {solutions}")
     elif not solutions:
@@ -287,9 +284,6 @@ def _prep_plot_expr(text, allow_full_render, context=None, funcs=None):
         try:
             expr = algebra.prepare_expr(rewritten, context=context, funcs=funcs)
         except algebra.AlgebraError:
-            # Only trust the LLM's "I rendered it myself" escape hatch when this is the
-            # only function in the request -- otherwise it silently discards whatever
-            # sibling functions already parsed fine (see run_plot below).
             if allow_full_render:
                 raise _RenderedPlot(rewritten) from None
             raise algebra.AlgebraError(
@@ -354,7 +348,6 @@ def _split_top_level(s):
 _split_functions = _split_top_level
 
 _PLOT_RE = re.compile(r"^(?:plot|graph)\b[:\s]*(.*)$", re.I)
-# d/dx(expr) with a real wrapping paren pair, vs. bare d/dx expr with no wrapping.
 _DDX_WRAPPED_RE = re.compile(r"^d\s*/\s*d([a-zA-Z])\s*\((.*)\)\s*$", re.I)
 _DDX_BARE_RE = re.compile(r"^d\s*/\s*d([a-zA-Z])\s+(.*)$", re.I)
 _DIFF_RE = re.compile(r"^(?:derivative(?:\s+of)?|differentiate|diff)\b[:\s]*(.*)$", re.I)
@@ -427,9 +420,6 @@ def _setup_history():
         pass
     readline.set_history_length(1000)
     if hasattr(readline, "set_auto_history"):
-        # Python >= 3.13: input() no longer auto-records history by default, so we
-        # add each line ourselves in run_repl() instead -- make sure it's not doing
-        # both and duplicating entries.
         readline.set_auto_history(False)
     atexit.register(readline.write_history_file, _HISTORY_FILE)
 

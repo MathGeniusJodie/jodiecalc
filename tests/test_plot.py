@@ -12,7 +12,6 @@ def test_blend_identical_colors_is_unchanged():
 
 
 def test_blend_two_colors_matches_linear_space_average():
-    # Hand-computed via sRGB -> linear -> average -> sRGB for the R channel.
     blue = (57, 135, 229)
     aqua = (25, 158, 112)
     r, g, b = plot._blend([blue, aqua])
@@ -28,4 +27,4 @@ def test_render_plot_smoke():
     )
     assert "sin(x)" in art
     assert "cos(x)" in art
-    assert "\x1b[38;2;" in art  # truecolor escapes present
+    assert "\x1b[38;2;" in art

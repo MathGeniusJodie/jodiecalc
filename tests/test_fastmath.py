@@ -17,8 +17,8 @@ def test_basic_arithmetic():
 
 
 def test_precedence_and_associativity():
-    assert ev("2^3^2") == 512  # right-assoc: 2^(3^2)
-    assert ev("-2^2") == -4  # unary minus binds looser than ^
+    assert ev("2^3^2") == 512
+    assert ev("-2^2") == -4
     assert ev("2**10") == 1024
 
 

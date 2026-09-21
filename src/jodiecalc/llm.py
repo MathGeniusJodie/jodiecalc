@@ -20,7 +20,7 @@ __all__ = ["LLMError", "fallback"]
 _OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 _MODEL = "@preset/cheap"
 _REQUEST_TIMEOUT = 30
-_EXEC_TIMEOUT = 10  # seconds, both wall-clock (subprocess) and CPU (rlimit)
+_EXEC_TIMEOUT = 10
 
 
 class LLMError(Exception):
@@ -111,9 +111,6 @@ def _request_code(mode, query):
 
 
 def _limit_resources():
-    # Best-effort: some environments (containers, restricted uids) won't allow
-    # lowering these further, which is fine -- this is a vague sandbox, not a hard
-    # boundary, so we just skip a limit that can't be set rather than failing closed.
     try:
         resource.setrlimit(resource.RLIMIT_CPU, (_EXEC_TIMEOUT, _EXEC_TIMEOUT))
     except (ValueError, OSError):
@@ -125,8 +122,6 @@ def _limit_resources():
 
 
 def _sandbox_env():
-    # Deliberately minimal so the generated code has nothing to leak: no
-    # OPENROUTER_API_KEY or other ambient secrets, just enough to start Python.
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
     home = os.environ.get("HOME")
     if home:
@@ -150,9 +145,6 @@ def _run_code(code):
     if proc.returncode != 0:
         stderr = proc.stderr.strip()
         if stderr:
-            # Full traceback goes to stderr for anyone debugging (same channel the
-            # generated code is echoed to); the exception itself stays short so it
-            # doesn't dump internal file paths and frozen-runpy frames at the user.
             print(stderr, file=sys.stderr)
             detail = stderr.splitlines()[-1]
         else:

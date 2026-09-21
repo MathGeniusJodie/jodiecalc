@@ -17,11 +17,7 @@ __all__ = [
 
 _TRANSFORMATIONS = standard_transformations + (implicit_multiplication_application, convert_xor)
 
-# sympy's default parser namespace already exposes sin/cos/sqrt/pi/... (equivalent to
-# `from sympy import *`); these are the extra aliases a calculator user expects.
-# "ans" is here so the parser's auto-split-unknown-identifiers behavior (which would
-# otherwise read it as a*n*s) recognizes it as one name -- the REPL binds it to the
-# value of the last result.
+# Prevents implicit multiplication from splitting "ans" into a*n*s.
 _LOCAL_DICT = {"ln": sympy.log, "e": sympy.E, "i": sympy.I, "ans": sympy.Symbol("ans")}
 
 
@@ -35,9 +31,7 @@ def to_sympy(text, funcs=None):
         raise AlgebraError("empty expression")
     local_dict = _LOCAL_DICT
     if funcs:
-        # Without this, the parser's implicit-multiplication step can't tell a call
-        # to a not-yet-known name from adjacent-symbol multiplication and reads
-        # "f(3)" as "f*3" -- pre-registering the name as callable disambiguates it.
+        # Prevents implicit multiplication from parsing unknown function calls as multiplication (e.g. f(3) as f*3).
         local_dict = {**_LOCAL_DICT, **{name: sympy.Function(name) for name in funcs}}
     try:
         return parse_expr(text, transformations=_TRANSFORMATIONS, local_dict=local_dict, evaluate=True)
@@ -151,8 +145,6 @@ def do_diff(text, var=None, order=1, context=None, funcs=None):
         raise AlgebraError(str(e)) from e
 
 
-# sympy.limit's dir: '+' (from above), '-' (from below), or '+-' (both sides must
-# agree). '+-' is the closer match to how a calculator user reads "the limit".
 _INF_ALIASES = {
     "infinity": sympy.oo, "inf": sympy.oo, "oo": sympy.oo,
     "-infinity": -sympy.oo, "-inf": -sympy.oo, "-oo": -sympy.oo,
@@ -178,7 +170,6 @@ def do_integrate(text, var=None, context=None, funcs=None, lower=None, upper=Non
     return result
 
 
-# Longer operators first so e.g. "<=" is matched whole, not split on the "=" inside it.
 _RELATIONAL_OPS = (
     ("==", sympy.Eq), ("!=", sympy.Ne),
     ("<=", sympy.Le), (">=", sympy.Ge),
@@ -258,7 +249,6 @@ def _parse_limit_point(text):
     text = text.strip()
     direction = None
     if len(text) > 1 and text[-1] in "+-":
-        # trailing sign denotes a one-sided approach, e.g. "0+" or "1-"
         direction = text[-1]
         text = text[:-1].strip()
     return _parse_bound_value(text), direction

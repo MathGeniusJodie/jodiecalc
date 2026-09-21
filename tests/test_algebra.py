@@ -37,11 +37,6 @@ def test_do_integrate_unsupported_raises():
 
 
 def test_do_integrate_internal_sympy_error_becomes_algebra_error():
-    # This expression parses fine but trips a sympy internal exception
-    # (meijerint._CoeffExpValueError, not AlgebraError/NotImplementedError)
-    # deep in its integration algorithm; do_integrate must still surface it
-    # as an AlgebraError so callers can fall back to the LLM instead of
-    # crashing with a raw traceback.
     with pytest.raises(algebra.AlgebraError):
         algebra.do_integrate("1/(x**2+1)**0.5")
 
@@ -89,13 +84,11 @@ def test_do_limit_requires_point():
 
 
 def test_context_substitution_leaves_working_var_alone():
-    # y is a known session value but x (the diff variable) must stay symbolic.
     result = algebra.do_diff("x**2 * y", context={"y": sympy.Integer(10)})
     assert result == sympy.sympify("20*x")
 
 
 def test_context_substitution_resolves_solve_variable_automatically():
-    # z is known; w is the only symbol left once z is folded in, so no --var needed.
     sym, solutions = algebra.do_solve("z + w - 20", context={"z": sympy.Integer(50)})
     assert sym.name == "w"
     assert solutions == [sympy.Integer(-30)]
@@ -180,8 +173,6 @@ def test_do_solve_system_context_substitution():
 
 
 def test_do_solve_numeric_fallback_for_transcendental_equation():
-    # sympy.solve can't find a closed form for x = cos(x); nsolve should still
-    # land on the well-known root near 0.739 before this falls through to the LLM.
     sym, solutions = algebra.do_solve("x - cos(x)")
     assert sym.name == "x"
     assert len(solutions) == 1
