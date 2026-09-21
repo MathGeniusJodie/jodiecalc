@@ -75,11 +75,11 @@ class _Canvas:
         # Curve colors accumulate per cell (one entry per distinct curve, for
         # blending); axis dots are tracked separately so they stay recessive
         # and never get pulled into a curve blend.
-        self.curve_colors = [[None] * width_chars for _ in range(height_chars)]
+        self.curve_colors = [[[] for _ in range(width_chars)] for _ in range(height_chars)]
         self.axis_color = [[None] * width_chars for _ in range(height_chars)]
 
     def set(self, px, py, color=None, axis=False):
-        if px < 0 or px >= self.wp or py < 0 or py >= self.hp:
+        if not (0 <= px < self.wp and 0 <= py < self.hp):
             return
         cx, cy = px // 2, py // 4
         self.grid[cy][cx] |= _DOT_BITS[py % 4][px % 2]
@@ -87,17 +87,11 @@ class _Canvas:
             return
         if axis:
             self.axis_color[cy][cx] = color
-            return
-        cell = self.curve_colors[cy][cx]
-        if cell is None:
-            cell = []
-            self.curve_colors[cy][cx] = cell
-        if color not in cell:
-            cell.append(color)
+        elif color not in self.curve_colors[cy][cx]:
+            self.curve_colors[cy][cx].append(color)
 
     def vline(self, px, py0, py1, color=None, axis=False):
-        lo, hi = sorted((py0, py1))
-        for py in range(lo, hi + 1):
+        for py in range(min(py0, py1), max(py0, py1) + 1):
             self.set(px, py, color, axis=axis)
 
     def render_rows(self):
@@ -111,10 +105,7 @@ class _Canvas:
                     continue
                 ch = chr(0x2800 + bits)
                 curves = self.curve_colors[cy][cx]
-                if curves:
-                    rgb = _blend(curves)
-                else:
-                    rgb = self.axis_color[cy][cx]
+                rgb = _blend(curves) if curves else self.axis_color[cy][cx]
                 chars.append(f"{_ansi(rgb)}{ch}{_RESET}" if rgb else ch)
             rows.append("".join(chars))
         return rows

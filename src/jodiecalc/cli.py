@@ -132,7 +132,7 @@ def _try_or_fallback(mode, text, compute, render=print_result, fallback_query=No
     try:
         result = compute()
     except _FALLBACK_TRIGGERS:
-        text_result = llm.fallback(mode, text if fallback_query is None else fallback_query)
+        text_result = llm.fallback(mode, fallback_query or text)
         print(text_result)
         return text_result
     render(result)
@@ -150,14 +150,14 @@ def run_eval(text, context=None, funcs=None):
     return _try_or_fallback("eval", text, lambda: algebra.do_eval(text, context=context, funcs=funcs))
 
 
-def run_diff(text, var, order, context=None, funcs=None):
+def run_diff(text, var=None, order=1, context=None, funcs=None):
     return _try_or_fallback(
         "diff", text, lambda: algebra.do_diff(text, var, order, context=context, funcs=funcs),
         fallback_query=_fallback_query(text, var, order),
     )
 
 
-def run_integrate(text, var, context=None, funcs=None, lower=None, upper=None):
+def run_integrate(text, var=None, context=None, funcs=None, lower=None, upper=None):
     fallback_query = _fallback_query(text, var)
     if lower is not None:
         fallback_query = f"{fallback_query} from {lower} to {upper}"
@@ -210,8 +210,8 @@ def _parse_var_names(var):
     return [v for v in _VAR_NAME_SPLIT_RE.split(var.strip()) if v]
 
 
-def run_solve(text, var, context=None, funcs=None):
-    parts = _split_functions(text)
+def run_solve(text, var=None, context=None, funcs=None):
+    parts = _split_top_level(text)
     if len(parts) > 1:
         return _try_or_fallback(
             "solve", text,
@@ -230,12 +230,10 @@ _LIMIT_AS_RE = re.compile(r"\bas\s+([a-zA-Z]\w*)\s*(?:->|→|=>|goes\s+to|approa
 
 def _split_limit_clause(s):
     m = _LIMIT_AS_RE.search(s)
-    if m:
-        return s[: m.start()].strip(), m.group(1), m.group(2)
-    return s.strip(), None, None
+    return (s[: m.start()].strip(), m.group(1), m.group(2)) if m else (s.strip(), None, None)
 
 
-def run_limit(text, var, point, direction=None, context=None, funcs=None):
+def run_limit(text, var=None, point=None, direction=None, context=None, funcs=None):
     if point is None:
         text, clause_var, point = _split_limit_clause(text)
         var = var or clause_var
@@ -248,20 +246,16 @@ def run_limit(text, var, point, direction=None, context=None, funcs=None):
 
 
 _CONVERT_PREFIX_RE = re.compile(r"^convert\b[:\s]*(.*)$", re.I)
-_CONVERT_TO_RE = re.compile(r"^(.*?)\s+to\s+(.+)$", re.I)
-_CONVERT_IN_RE = re.compile(r"^(.*?)\s+in\s+(.+)$", re.I)
+_CONVERT_TARGET_RE = re.compile(r"^(.*?)\s+(?:to|in)\s+(.+)$", re.I)
 _LEADING_NUMBER_RE = re.compile(r"^\s*[+-]?(?:\d+\.?\d*|\.\d+)")
 
 
 def _split_convert_text(s):
-    m = _CONVERT_TO_RE.match(s) or _CONVERT_IN_RE.match(s)
+    m = _CONVERT_TARGET_RE.match(s)
     if not m:
         return None
     value, target = m.group(1).strip(), m.group(2).strip()
-    if not re.search(r"[a-zA-Z]", target):
-        # bare numbers on the right (e.g. "1 to 3") aren't a unit conversion
-        return None
-    return value, target
+    return (value, target) if re.search(r"[a-zA-Z]", target) else None
 
 
 def run_convert(value_text, target_text):
@@ -287,15 +281,11 @@ class _RenderedPlot(Exception):
 
 def _prep_plot_expr(text, allow_full_render, context=None, funcs=None):
     try:
-        expr = algebra.to_sympy(text, funcs)
-        expr = algebra.substitute_functions(expr, funcs)
-        expr = algebra.substitute_context(expr, context)
+        expr = algebra.prepare_expr(text, context=context, funcs=funcs)
     except algebra.AlgebraError:
         rewritten = llm.fallback("plot", text)
         try:
-            expr = algebra.to_sympy(rewritten, funcs)
-            expr = algebra.substitute_functions(expr, funcs)
-            expr = algebra.substitute_context(expr, context)
+            expr = algebra.prepare_expr(rewritten, context=context, funcs=funcs)
         except algebra.AlgebraError:
             # Only trust the LLM's "I rendered it myself" escape hatch when this is the
             # only function in the request -- otherwise it silently discards whatever
@@ -331,48 +321,37 @@ def run_plot(exprs, xmin, xmax, ymin, ymax, width, height, context=None, funcs=N
 
 
 _VAR_CLAUSE_RE = re.compile(r"\b(?:for|wrt|with respect to)\s+([a-zA-Z]\w*)\s*$", re.I)
-
-
-def _split_var_clause(s):
-    m = _VAR_CLAUSE_RE.search(s)
-    if m:
-        return s[: m.start()].strip(), m.group(1)
-    return s.strip(), None
-
-
-# Same as _VAR_CLAUSE_RE but for solve, where "for x, y" / "for x and y" naming a
-# whole system's unknowns is meaningful (diff/integrate/limit only ever take one).
 _MULTI_VAR_CLAUSE_RE = re.compile(
     r"\b(?:for|wrt|with respect to)\s+([a-zA-Z]\w*(?:\s*(?:,|and)\s*[a-zA-Z]\w*)*)\s*$", re.I
 )
 
 
+def _split_var_clause(s, multi=False):
+    pat = _MULTI_VAR_CLAUSE_RE if multi else _VAR_CLAUSE_RE
+    m = pat.search(s)
+    return (s[: m.start()].strip(), m.group(1)) if m else (s.strip(), None)
+
+
 def _split_solve_var_clause(s):
-    m = _MULTI_VAR_CLAUSE_RE.search(s)
-    if m:
-        return s[: m.start()].strip(), m.group(1)
-    return s.strip(), None
+    return _split_var_clause(s, multi=True)
 
 
-def _split_functions(s):
+def _split_top_level(s):
     parts, depth, cur = [], 0, ""
     for tok in re.split(r"(\(|\)|,|\band\b)", s, flags=re.I):
-        if tok == "(":
-            depth += 1
-            cur += tok
-        elif tok == ")":
-            depth -= 1
-            cur += tok
-        elif depth == 0 and (tok == "," or tok.lower() == "and"):
+        if depth == 0 and tok.lower() in (",", "and"):
             if cur.strip():
                 parts.append(cur.strip())
             cur = ""
         else:
+            depth += (tok == "(") - (tok == ")")
             cur += tok
     if cur.strip():
         parts.append(cur.strip())
     return parts or [s.strip()]
 
+
+_split_functions = _split_top_level
 
 _PLOT_RE = re.compile(r"^(?:plot|graph)\b[:\s]*(.*)$", re.I)
 # d/dx(expr) with a real wrapping paren pair, vs. bare d/dx expr with no wrapping.
@@ -388,65 +367,52 @@ _INTEGRATE_BOUNDS_RE = re.compile(r"\bfrom\s+(.+?)\s+to\s+(.+?)\s*$", re.I)
 
 def _split_integrate_bounds(s):
     m = _INTEGRATE_BOUNDS_RE.search(s)
-    if m:
-        return s[: m.start()].strip(), m.group(1).strip(), m.group(2).strip()
-    return s.strip(), None, None
+    return (s[: m.start()].strip(), m.group(1).strip(), m.group(2).strip()) if m else (s.strip(), None, None)
 
 
 def run_query(text, args, context=None, funcs=None):
     text = text.strip()
 
-    m = _PLOT_RE.match(text)
-    if m:
-        exprs = _split_functions(m.group(1))
+    if m := _PLOT_RE.match(text):
         return run_plot(
-            exprs, args.xmin, args.xmax, args.ymin, args.ymax, args.width, args.height,
+            _split_top_level(m.group(1)),
+            args.xmin, args.xmax, args.ymin, args.ymax, args.width, args.height,
             context=context, funcs=funcs,
         )
 
-    m = _LIMIT_RE.match(text)
-    if m:
+    if m := _LIMIT_RE.match(text):
         expr, var, point = _split_limit_clause(m.group(1))
         return run_limit(expr, var, point, context=context, funcs=funcs)
 
-    m = _DDX_WRAPPED_RE.match(text) or _DDX_BARE_RE.match(text)
-    if m:
-        return run_diff(m.group(2), m.group(1), 1, context=context, funcs=funcs)
+    if m := (_DDX_WRAPPED_RE.match(text) or _DDX_BARE_RE.match(text)):
+        return run_diff(m.group(2), m.group(1), context=context, funcs=funcs)
 
-    m = _DIFF_RE.match(text)
-    if m:
+    if m := _DIFF_RE.match(text):
         expr, var = _split_var_clause(m.group(1))
-        return run_diff(expr, var, 1, context=context, funcs=funcs)
+        return run_diff(expr, var, context=context, funcs=funcs)
 
-    m = _INTEGRATE_RE.match(text)
-    if m:
+    if m := _INTEGRATE_RE.match(text):
         expr, lower, upper = _split_integrate_bounds(m.group(1))
         expr, var = _split_var_clause(expr)
         return run_integrate(expr, var, context=context, funcs=funcs, lower=lower, upper=upper)
 
-    m = _SIMPLIFY_RE.match(text)
-    if m:
+    if m := _SIMPLIFY_RE.match(text):
         return run_simplify(m.group(1), context=context, funcs=funcs)
 
-    m = _SOLVE_RE.match(text)
-    if m:
-        expr, var = _split_solve_var_clause(m.group(1))
+    if m := _SOLVE_RE.match(text):
+        expr, var = _split_var_clause(m.group(1), multi=True)
         return run_solve(expr, var, context=context, funcs=funcs)
 
-    m = _CONVERT_PREFIX_RE.match(text)
-    if m:
-        split = _split_convert_text(m.group(1))
-        if split is None:
-            raise algebra.AlgebraError(f"expected '<value> <unit> to <unit>', got {m.group(1)!r}")
+    if m := _CONVERT_PREFIX_RE.match(text):
+        if split := _split_convert_text(m.group(1)):
+            return run_convert(*split)
+        raise algebra.AlgebraError(f"expected '<value> <unit> to <unit>', got {m.group(1)!r}")
+
+    if _LEADING_NUMBER_RE.match(text) and (split := _split_convert_text(text)):
         return run_convert(*split)
 
-    if _LEADING_NUMBER_RE.match(text):
-        split = _split_convert_text(text)
-        if split is not None:
-            return run_convert(*split)
-
     if "=" in text and "==" not in text and re.search(r"[a-zA-Z]", text):
-        expr, var = _split_solve_var_clause(text)
+        expr, var = _split_var_clause(text, multi=True)
         return run_solve(expr, var, context=context, funcs=funcs)
 
     return run_eval(text, context=context, funcs=funcs)
@@ -479,7 +445,7 @@ def _split_statement_chain(line):
     statements in order. Anything else -- notably `plot sin(x), cos(x)`, which
     already means "two functions to one plot call" -- is left as a single line,
     so this can't collide with commands that use "," internally themselves."""
-    parts = _split_functions(line)
+    parts = _split_top_level(line)
     if len(parts) > 1 and all(_ASSIGN_RE.match(p) or _FUNC_DEF_RE.match(p) for p in parts):
         return parts
     return [line]
@@ -510,18 +476,16 @@ def run_repl(parser):
         try:
             for stmt in _split_statement_chain(line):
                 stmt = stmt.strip()
-                mdef = _FUNC_DEF_RE.match(stmt)
-                massign = None if mdef else _ASSIGN_RE.match(stmt)
-                if mdef:
-                    name = mdef.group(1)
-                    params = [p.strip() for p in mdef.group(2).split(",")]
-                    body = algebra.do_define(mdef.group(3), params, context=state, funcs=funcs)
+                if mdef := _FUNC_DEF_RE.match(stmt):
+                    name, params_str, body_str = mdef.groups()
+                    params = [p.strip() for p in params_str.split(",")]
+                    body = algebra.do_define(body_str, params, context=state, funcs=funcs)
                     funcs[name] = (params, body)
                     head = sympy.Function(name)(*(sympy.Symbol(p) for p in params))
                     print(sympy.pretty(sympy.Eq(head, body, evaluate=False)))
                     continue
-                if massign:
-                    name, rhs = massign.group(1), massign.group(2)
+                if massign := _ASSIGN_RE.match(stmt):
+                    name, rhs = massign.groups()
                     result = algebra.do_eval(rhs, context=state, funcs=funcs)
                     print_result(result)
                     state[name] = result
@@ -555,18 +519,20 @@ def main(argv=None):
             if not text:
                 return run_repl(parser)
             run_query(text, args)
-        elif command == "eval":
-            run_eval(" ".join(args.expr))
+        else:
+            expr = " ".join(args.expr) if hasattr(args, "expr") else ""
+        if command == "eval":
+            run_eval(expr)
         elif command == "diff":
-            run_diff(" ".join(args.expr), args.var, args.order)
+            run_diff(expr, args.var, args.order)
         elif command == "integrate":
-            run_integrate(" ".join(args.expr), args.var, lower=args.lower, upper=args.upper)
+            run_integrate(expr, args.var, lower=args.lower, upper=args.upper)
         elif command == "simplify":
-            run_simplify(" ".join(args.expr))
+            run_simplify(expr)
         elif command == "solve":
-            run_solve(" ".join(args.expr), args.var)
+            run_solve(expr, args.var)
         elif command == "limit":
-            run_limit(" ".join(args.expr), args.var, args.point, args.direction)
+            run_limit(expr, args.var, args.point, args.direction)
         elif command == "convert":
             run_convert(args.value, args.target)
         elif command == "plot":

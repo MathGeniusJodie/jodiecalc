@@ -11,7 +11,7 @@ from sympy.parsing.sympy_parser import (
 
 __all__ = [
     "AlgebraError", "to_sympy", "resolve_var", "substitute_context", "substitute_functions",
-    "resolve_working_var", "do_simplify", "do_diff", "do_integrate", "do_solve",
+    "resolve_working_var", "prepare_expr", "do_simplify", "do_diff", "do_integrate", "do_solve",
     "do_solve_system", "do_eval", "do_limit", "do_define",
 ]
 
@@ -98,15 +98,19 @@ def substitute_functions(expr, funcs):
     raise AlgebraError("function definitions reference each other in a cycle")
 
 
-def _prepare(text, funcs):
-    return substitute_functions(to_sympy(text, funcs), funcs)
+def prepare_expr(text, context=None, funcs=None, protect=None):
+    """Parse text to sympy, expand user functions, and fold in context (if given)."""
+    expr = substitute_functions(to_sympy(text, funcs), funcs)
+    return substitute_context(expr, context, protect=protect) if context else expr
+
+
+_prepare = lambda text, funcs: substitute_functions(to_sympy(text, funcs), funcs)
 
 
 def do_define(body_text, params, context=None, funcs=None):
     """Parse a user-defined function body (the RHS of ``f(x) = ...``), expanding any
     functions it calls and folding in session variables other than its own parameters."""
-    expr = _prepare(body_text, funcs)
-    return substitute_context(expr, context, protect=params)
+    return prepare_expr(body_text, context=context, funcs=funcs, protect=params)
 
 
 def resolve_working_var(expr, var, context):
@@ -121,54 +125,52 @@ def resolve_working_var(expr, var, context):
     pre-substitution expression -- same ambiguous-request error as without a
     session at all -- and protect that one symbol from being substituted away.
     """
-    if var:
-        sym = resolve_var(expr, var)
-        return sym, substitute_context(expr, context, protect=sym.name)
-    if context:
+    if not var and context:
         candidate = substitute_context(expr, context)
-        free = candidate.free_symbols
-        if len(free) == 1:
-            return next(iter(free)), candidate
-    sym = resolve_var(expr, None)
+        if len(candidate.free_symbols) == 1:
+            return next(iter(candidate.free_symbols)), candidate
+    sym = resolve_var(expr, var)
     return sym, substitute_context(expr, context, protect=sym.name)
 
 
 def do_simplify(text, context=None, funcs=None):
-    expr = _prepare(text, funcs)
-    expr = substitute_context(expr, context)
     try:
-        return sympy.simplify(expr)
+        return sympy.simplify(prepare_expr(text, context=context, funcs=funcs))
     except Exception as e:
         raise AlgebraError(str(e)) from e
 
 
+do_eval = do_simplify
+
+
 def do_diff(text, var=None, order=1, context=None, funcs=None):
-    expr = _prepare(text, funcs)
-    sym, expr = resolve_working_var(expr, var, context)
+    sym, expr = resolve_working_var(_prepare(text, funcs), var, context)
     try:
         return sympy.diff(expr, sym, order)
     except Exception as e:
         raise AlgebraError(str(e)) from e
 
 
+# sympy.limit's dir: '+' (from above), '-' (from below), or '+-' (both sides must
+# agree). '+-' is the closer match to how a calculator user reads "the limit".
+_INF_ALIASES = {
+    "infinity": sympy.oo, "inf": sympy.oo, "oo": sympy.oo,
+    "-infinity": -sympy.oo, "-inf": -sympy.oo, "-oo": -sympy.oo,
+}
+
+
 def _parse_bound_value(text):
     text = str(text).strip()
-    low = text.lower()
-    if low in _INF_ALIASES:
-        return _INF_ALIASES[low]
-    return to_sympy(text)
+    return _INF_ALIASES.get(text.lower()) or to_sympy(text)
 
 
 def do_integrate(text, var=None, context=None, funcs=None, lower=None, upper=None):
     if (lower is None) != (upper is None):
         raise AlgebraError("a definite integral needs both a lower and an upper bound")
-    expr = _prepare(text, funcs)
-    sym, expr = resolve_working_var(expr, var, context)
+    sym, expr = resolve_working_var(_prepare(text, funcs), var, context)
     try:
-        if lower is not None:
-            result = sympy.integrate(expr, (sym, _parse_bound_value(lower), _parse_bound_value(upper)))
-        else:
-            result = sympy.integrate(expr, sym)
+        bounds = (sym, _parse_bound_value(lower), _parse_bound_value(upper)) if lower is not None else sym
+        result = sympy.integrate(expr, bounds)
     except Exception as e:
         raise AlgebraError(str(e)) from e
     if result.has(sympy.Integral):
@@ -191,7 +193,7 @@ def _parse_equation(text, funcs=None):
         if op in text:
             lhs, rhs = text.split(op, 1)
             return rel(_prepare(lhs, funcs), _prepare(rhs, funcs))
-    return sympy.Eq(_prepare(text, funcs), to_sympy("0"))
+    return sympy.Eq(_prepare(text, funcs), sympy.S.Zero)
 
 
 def _try_numeric_solve(eq, sym):
@@ -208,9 +210,7 @@ def _try_numeric_solve(eq, sym):
             residual = complex(expr.subs(sym, root))
         except Exception:
             continue
-        if abs(residual) > 1e-6:
-            continue
-        if not any(abs(complex(root) - complex(r)) < 1e-6 for r in roots):
+        if abs(residual) <= 1e-6 and not any(abs(complex(root) - complex(r)) < 1e-6 for r in roots):
             roots.append(root)
     return roots or None
 
@@ -243,9 +243,7 @@ def do_solve_system(texts, var_names=None, context=None, funcs=None):
     else:
         if context:
             eqs = [substitute_context(eq, context) for eq in eqs]
-        free = set()
-        for eq in eqs:
-            free |= eq.free_symbols
+        free = set().union(*(eq.free_symbols for eq in eqs))
         syms = sorted(free, key=lambda s: s.name)
     if not syms:
         raise AlgebraError("no variables to solve for")
@@ -254,18 +252,6 @@ def do_solve_system(texts, var_names=None, context=None, funcs=None):
     except Exception as e:
         raise AlgebraError(str(e)) from e
     return syms, solutions
-
-
-def do_eval(text, context=None, funcs=None):
-    return do_simplify(text, context, funcs)
-
-
-# sympy.limit's dir: '+' (from above), '-' (from below), or '+-' (both sides must
-# agree). '+-' is the closer match to how a calculator user reads "the limit".
-_INF_ALIASES = {
-    "infinity": sympy.oo, "inf": sympy.oo, "oo": sympy.oo,
-    "-infinity": -sympy.oo, "-inf": -sympy.oo, "-oo": -sympy.oo,
-}
 
 
 def _parse_limit_point(text):
@@ -281,8 +267,7 @@ def _parse_limit_point(text):
 def do_limit(text, var=None, point=None, direction=None, context=None, funcs=None):
     if not point:
         raise AlgebraError("a limit point is required, e.g. 'as x -> 0' or --point 0")
-    expr = _prepare(text, funcs)
-    sym, expr = resolve_working_var(expr, var, context)
+    sym, expr = resolve_working_var(_prepare(text, funcs), var, context)
     pt, point_dir = _parse_limit_point(str(point))
     try:
         return sympy.limit(expr, sym, pt, dir=direction or point_dir or "+-")

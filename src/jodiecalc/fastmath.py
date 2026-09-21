@@ -59,10 +59,8 @@ _VARIADIC = {"min": min, "max": max, "gcd": math.gcd, "lcm": math.lcm}
 
 def _eval_call(name, args):
     if name == "log":
-        if len(args) == 1:
-            return math.log(args[0])
-        if len(args) == 2:
-            return math.log(args[0], args[1])
+        if len(args) in (1, 2):
+            return math.log(*args)
         raise FastMathError("log takes 1 or 2 arguments")
     if name in _VARIADIC:
         if not args:
@@ -104,15 +102,20 @@ class _Parser:
         self.i += 1
         return t
 
-    def _expect_op(self, text):
+    def _match(self, kind, *texts):
         t = self._peek()
-        if t is None or t[0] != "OP" or t[1] != text:
-            raise FastMathError(f"expected {text!r}, near {t}")
-        return self._advance()
+        if t and t[0] == kind and (not texts or t[1] in texts):
+            self._advance()
+            return t[1]
+        return None
+
+    def _expect_op(self, text):
+        if not self._match("OP", text):
+            raise FastMathError(f"expected {text!r}, near {self._peek()}")
 
     def _at_atom_start(self):
         t = self._peek()
-        return t is not None and (t[0] in ("NUM", "IDENT") or (t[0] == "OP" and t[1] == "("))
+        return t is not None and (t[0] in ("NUM", "IDENT") or t == ("OP", "("))
 
     def parse(self):
         val = self.expression()
@@ -122,25 +125,19 @@ class _Parser:
 
     def expression(self):
         val = self.term()
-        while True:
-            t = self._peek()
-            if t and t[0] == "OP" and t[1] in ("+", "-"):
-                self._advance()
-                rhs = self.term()
-                val = val + rhs if t[1] == "+" else val - rhs
-            else:
-                return val
+        while op := self._match("OP", "+", "-"):
+            rhs = self.term()
+            val = val + rhs if op == "+" else val - rhs
+        return val
 
     def term(self):
         val = self.unary()
         while True:
-            t = self._peek()
-            if t and t[0] == "OP" and t[1] in ("*", "/", "%"):
-                self._advance()
+            if op := self._match("OP", "*", "/", "%"):
                 rhs = self.unary()
-                if t[1] == "*":
+                if op == "*":
                     val = val * rhs
-                elif t[1] == "/":
+                elif op == "/":
                     val = val / rhs
                 else:
                     val = math.fmod(val, rhs)
@@ -150,62 +147,43 @@ class _Parser:
                 return val
 
     def unary(self):
-        t = self._peek()
-        if t and t[0] == "OP" and t[1] in ("+", "-"):
-            self._advance()
+        if op := self._match("OP", "+", "-"):
             val = self.unary()
-            return val if t[1] == "+" else -val
+            return val if op == "+" else -val
         return self.power()
 
     def power(self):
         val = self.postfix()
-        t = self._peek()
-        if t and t[0] == "POW":
-            self._advance()
-            rhs = self.unary()
-            return val ** rhs
-        return val
+        return val ** self.unary() if self._match("POW") else val
 
     def postfix(self):
         val = self.atom()
-        while True:
-            t = self._peek()
-            if t and t[0] == "OP" and t[1] == "!":
-                self._advance()
-                val = _fact(val)
-            else:
-                return val
+        while self._match("OP", "!"):
+            val = _fact(val)
+        return val
 
     def atom(self):
-        t = self._peek()
-        if t is None:
-            raise FastMathError("unexpected end of expression")
-        if t[0] == "NUM":
-            self._advance()
-            return float(t[1]) if any(c in t[1] for c in ".eE") else int(t[1])
-        if t[0] == "OP" and t[1] == "(":
-            self._advance()
+        if num := self._match("NUM"):
+            return float(num) if any(c in num for c in ".eE") else int(num)
+        if self._match("OP", "("):
             val = self.expression()
             self._expect_op(")")
             return val
-        if t[0] == "IDENT":
-            self._advance()
-            name = t[1]
-            nxt = self._peek()
-            if nxt and nxt[0] == "OP" and nxt[1] == "(":
-                self._advance()
+        if name := self._match("IDENT"):
+            if self._match("OP", "("):
                 args = []
-                if not (self._peek() and self._peek() == ("OP", ")")):
+                if self._peek() != ("OP", ")"):
                     args.append(self.expression())
-                    while self._peek() and self._peek() == ("OP", ","):
-                        self._advance()
+                    while self._match("OP", ","):
                         args.append(self.expression())
                 self._expect_op(")")
                 return _eval_call(name, args)
             if name in CONSTANTS:
                 return CONSTANTS[name]
             raise FastMathError(f"unknown identifier {name!r}")
-        raise FastMathError(f"unexpected token {t}")
+        if self._peek() is None:
+            raise FastMathError("unexpected end of expression")
+        raise FastMathError(f"unexpected token {self._peek()}")
 
 
 def evaluate(text):
