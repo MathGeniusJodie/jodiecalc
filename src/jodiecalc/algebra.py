@@ -19,7 +19,7 @@ from sympy.parsing.sympy_parser import (
     standard_transformations,
 )
 
-from .fastmath import FUNCTION_NAMES
+from .fastmath import FUNCTION_NAMES, NUMBER, RADIX_INTEGER
 from .errors import AlgebraError, CalcError, InputError
 
 __all__ = [
@@ -41,7 +41,8 @@ def _variance(*xs):
 
 _LOCAL_DICT = {
     "ans": sympy.Symbol("ans"),  # or it would be split into a*n*s
-    "ln": sympy.log, "e": sympy.E, "i": sympy.I, "inf": sympy.oo, "infinity": sympy.oo,
+    "ln": sympy.log, "e": sympy.E, "i": sympy.I,
+    "inf": sympy.oo, "infinity": sympy.oo, "Infinity": sympy.oo,
     "arcsin": sympy.asin, "arccos": sympy.acos, "arctan": sympy.atan,
     "ceil": sympy.ceiling, "mod": sympy.Mod,
     "log2": lambda x: sympy.log(x, 2), "log10": lambda x: sympy.log(x, 10),
@@ -66,11 +67,12 @@ _GLOBAL_DICT = _build_global_dict()
 
 # Numbers come first so that the "e5" of 1e5 and the "xff" of 0xff aren't taken for names.
 _NAME_RE = re.compile(
-    r"0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?"
+    rf"{RADIX_INTEGER}|{NUMBER}"
     r"|(?P<name>[^\W\d]\w*)(?P<call>\s*\()?"
 )
 # Short enough to pass for a product of variables, but never meant as one.
-_ENGLISH = frozenset("of to the and for mod per how who why day hex bin oct".split())
+_ENGLISH = frozenset("of to the and for per how who why day hex bin oct".split())
+_DEGREES_RE = re.compile(rf"({NUMBER})\s*(?:°|deg(?:rees?)?\b)", re.I)
 _FUNCTION_LETTERS = frozenset("fghFGH")  # f(x) is a function, where x(x+1) is a product
 
 
@@ -96,6 +98,7 @@ def _resolve_names(text, known):
     Left alone, sympy multiplies the letters of any name it doesn't know, so a misread word
     becomes a plausible-looking answer. Only names that could really be a product, such as
     ``xy``, are left for it to split."""
+    text = _DEGREES_RE.sub(r"(\1*pi/180)", text)
     text = re.sub(r"\blambda\b", "lamda", text)  # a Python keyword
     text = re.sub(
         r"(?<![^\W\d])([^\W\d_])(\s*\()",
@@ -110,7 +113,7 @@ def _resolve_names(text, known):
             continue
         if name in _GLOBAL_DICT and (called or not callable(_GLOBAL_DICT[name])):
             continue
-        if len(name) == 1 or _is_greek(name) or (re.fullmatch(r"[^\W\d]+_?\w*", name) and not name.isalpha()):
+        if len(name) == 1 or _is_greek(name) or not name.isalpha():  # x_1, theta2
             if called and name not in _FUNCTION_LETTERS:
                 raise _unknown_word(name, called)
             symbols[name] = sympy.Function(name) if called else sympy.Symbol(name)
@@ -261,16 +264,8 @@ def do_diff(text, var=None, order=1, context=None, funcs=None):
         return sympy.diff(expr, sym, order)
 
 
-_INF_ALIASES = {
-    "infinity": sympy.oo, "inf": sympy.oo, "oo": sympy.oo,
-    "-infinity": -sympy.oo, "-inf": -sympy.oo, "-oo": -sympy.oo,
-}
-
-
 def _parse_bound_value(text, context=None, funcs=None):
-    text = str(text).strip()
-    return _INF_ALIASES.get(text.lower()) or prepare_expr(text, context=context, funcs=funcs)
-
+    return prepare_expr(str(text), context=context, funcs=funcs)
 
 def _evaluate_numerically(expr):
     """Evaluate an Integral or Sum that has no closed form, or raise AlgebraError."""

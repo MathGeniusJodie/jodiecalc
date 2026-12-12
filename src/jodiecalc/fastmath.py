@@ -12,14 +12,18 @@ import re
 from ._lazy import lazy_import
 from .errors import DomainError, FastMathError
 
-__all__ = ["FastMathError", "evaluate", "function_of_x", "format_number", "FUNCTION_NAMES"]
+__all__ = ["FastMathError", "evaluate", "function_of_x", "format_number", "FUNCTION_NAMES", "NUMBER", "RADIX_INTEGER"]
 
 statistics = lazy_import("statistics")
 
 
+# Regex fragments, shared so that every layer agrees on what a number looks like.
+NUMBER = r"(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?"
+RADIX_INTEGER = r"0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+"
+
 _TOKEN_RE = re.compile(
-    r"""
-      (?P<NUM>0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+|\d+\.\d+(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?|\d+(?:[eE][+-]?\d+)?)
+    rf"""
+      (?P<NUM>{RADIX_INTEGER}|{NUMBER})
     | (?P<IDENT>[A-Za-z_][A-Za-z0-9_]*)
     | (?P<POW>\*\*|\^)
     | (?P<OP>[+\-*/%(),!])

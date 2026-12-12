@@ -7,6 +7,7 @@ something else without complaint: "Mb" is a megabarn, "5 ft 3 in" is an area, an
 """
 from __future__ import annotations
 
+import contextlib
 import difflib
 import math
 import re
@@ -16,74 +17,99 @@ import pint
 from . import fastmath
 from .errors import FastMathError, InputError, UnitError
 
-__all__ = ["UnitError", "convert", "convert_mixed", "evaluate", "split_mixed_target"]
+__all__ = ["UnitError", "convert", "convert_parts", "evaluate"]
 
-# The cache makes loading the definitions several times faster from the second run on.
-_registry = pint.UnitRegistry(cache_folder=":auto:")
+# Names that pint lacks, or that it reads as something nobody means here: left alone, "Mb" is a
+# megabarn, "pa" a picoyear and "AU" an absorbance unit. A name defined here beats any prefixed
+# one, but lowercase abbreviations are only used where pint has no other meaning for them.
+_DEFINITIONS = """
+@alias bit = b
+kilobyte = 1e3 * byte = kB = KB = kb
+megabyte = 1e6 * byte = MB = mb
+gigabyte = 1e9 * byte = GB = gb
+terabyte = 1e12 * byte = TB = tb
+kilobit = 1e3 * bit = kbit = Kb
+megabit = 1e6 * bit = Mbit = Mb
+gigabit = 1e9 * bit = Gbit = Gb
+terabit = 1e12 * bit = Tbit = Tb
+kibibyte = 2**10 * byte = KiB = kib
+mebibyte = 2**20 * byte = MiB = mib
+gibibyte = 2**30 * byte = GiB = gib
+kilobit_per_second = kilobit / second = kbps
+megabit_per_second = megabit / second = Mbps = mbps
+gigabit_per_second = gigabit / second = Gbps = gbps
+nibble = 4 * bit
+astronomical_unit = 149597870700 * meter = au = AU
+light_second = speed_of_light * second
+light_minute = speed_of_light * minute
+@alias stone = st
+@alias fluid_ounce = fl_oz
+@alias troy_ounce = troy_oz
+@alias force_pound = pounds_force
+@alias foot_pound = ft_lb = ft_lbs = foot_lb = foot_lbs
+@alias molar_gas_constant = gas_constant = ideal_gas_constant
+quintal = 100 * kilogram
+mile_per_gallon = mile / gallon = mpg
+kilometer_per_hour = kilometer / hour = kph = kmh = kmph
+square_foot = foot ** 2 = ft² = sqft
+square_inch = inch ** 2 = in² = sqin
+square_yard = yard ** 2 = yd² = sqyd
+square_mile = mile ** 2 = mi² = sqmi
+square_meter = meter ** 2 = m² = sqm
+square_kilometer = kilometer ** 2 = km² = sqkm
+cubic_foot = foot ** 3 = ft³ = cuft
+cubic_inch = inch ** 3 = in³ = cuin
+cubic_meter = meter ** 3 = m³ = cbm
+footcandle = lumen / foot ** 2
+dozen = 12
+ppb = 1e-9
+kilocalorie = 1e3 * calorie = kcal = Cal
+@alias british_thermal_unit = btu
+@alias watt_hour = wh
+megawatt_hour = 1e6 * watt_hour = MWh = mwh
+gigawatt_hour = 1e9 * watt_hour = GWh = gwh
+@alias hertz = hz
+megahertz = 1e6 * hertz = MHz = mhz
+gigahertz = 1e9 * hertz = GHz = ghz
+@alias electron_volt = ev
+megaelectron_volt = 1e6 * electron_volt = MeV = mev
+@alias pascal = pa
+megapascal = 1e6 * pascal = MPa = mpa
+kilowatt = 1e3 * watt = kW = kw
+kilojoule = 1e3 * joule = kJ = kj
 
-# Names that pint lacks, or that it reads as something nobody means here.
-_ALIASES = {
-    "b": "bit", "kb": "kilobyte", "mb": "megabyte", "gb": "gigabyte", "tb": "terabyte",
-    "Kb": "kilobit", "Mb": "megabit", "Gb": "gigabit", "Tb": "terabit", "KB": "kilobyte",
-    "AU": "astronomical_unit", "Cal": "kilocalorie", "st": "stone", "stones": "stone",
-    "mpg": "(mile/gallon)", "floz": "fluid_ounce", "nibble": "(4*bit)", "nibbles": "(4*bit)",
-    "sqft": "foot^2", "sqin": "inch^2", "sqm": "meter^2", "sqkm": "kilometer^2",
-    "sqmi": "mile^2", "sqyd": "yard^2", "cuft": "foot^3", "cuin": "inch^3", "cbm": "meter^3",
-    "kmh": "(kilometer/hour)", "kmph": "(kilometer/hour)", "footcandle": "(lumen/foot^2)",
-    "quintal": "(100*kilogram)", "quintals": "(100*kilogram)", "ppb": "(1e-9)", "dozen": "(12)",
-    # A temperature inside a larger unit (W/(m °C)) is a difference, not a point on the scale.
-    "celsius": "delta_degree_Celsius", "degC": "delta_degree_Celsius",
-    "fahrenheit": "delta_degree_Fahrenheit", "degF": "delta_degree_Fahrenheit",
+@context fuel_economy
+    [length] ** 2 -> 1 / [length] ** 2: 1 / value
+    1 / [length] ** 2 -> [length] ** 2: 1 / value
+@end
+
+@context rotation
+    hertz = revolution / second
+@end
+"""
+
+# The cache makes loading pint's definitions several times faster from the second run on.
+_registry = pint.UnitRegistry(cache_folder=":auto:", on_redefinition="ignore")
+_registry.load_definitions(_DEFINITIONS.splitlines())
+_registry.enable_contexts("fuel_economy")
+
+# A temperature inside a larger unit (W/(m °C)) is a difference, not a point on the scale.
+_TEMPERATURE_DIFFERENCES = {
+    "celsius": "delta_degree_Celsius", "degc": "delta_degree_Celsius",
+    "fahrenheit": "delta_degree_Fahrenheit", "degf": "delta_degree_Fahrenheit",
 }
 # Lowercase is ambiguous between bits and bytes, so answers spell out which was used.
 _SPELLED_OUT = {
     "b": "bits", "kb": "kilobytes", "mb": "megabytes", "gb": "gigabytes", "tb": "terabytes",
 }
-# Tried only when the exact spelling means nothing, so "mW" stays milliwatt.
-_LOWERCASE_ALIASES = {
-    "wh": "watt_hour", "kwh": "kilowatt_hour", "mwh": "megawatt_hour", "gwh": "gigawatt_hour",
-    "btu": "british_thermal_unit", "btus": "british_thermal_unit",
-    "hz": "hertz", "khz": "kilohertz", "mhz": "megahertz", "ghz": "gigahertz",
-    "ev": "electron_volt", "kev": "kiloelectron_volt", "mev": "megaelectron_volt",
-    "pa": "pascal", "kpa": "kilopascal", "hpa": "hectopascal", "mpa": "megapascal",
-    "kw": "kilowatt", "kj": "kilojoule", "kib": "kibibyte", "mib": "mebibyte", "gib": "gibibyte",
-    "mbps": "(megabit/second)", "gbps": "(gigabit/second)", "kbps": "(kilobit/second)",
-}
 
-# Multi-word names, and constants that can be used as units ("2 times the speed of light").
-_PHRASES = [(re.compile(rf"\b(?:the\s+)?{pattern}\b", re.I), name) for pattern, name in (
-    (r"speed\s+of\s+light", "speed_of_light"),
-    (r"planck(?:'?s)?\s+constant", "planck_constant"),
-    (r"(?:gravitational\s+constant|constant\s+of\s+gravitation)", "newtonian_constant_of_gravitation"),
-    (r"boltzmann(?:'?s)?\s+constant", "boltzmann_constant"),
-    (r"stefan[\s-]+boltzmann\s+constant", "stefan_boltzmann_constant"),
-    (r"avogadro(?:'?s)?\s+(?:number|constant)", "avogadro_constant"),
-    (r"(?:ideal\s+|molar\s+)?gas\s+constant", "molar_gas_constant"),
-    (r"elementary\s+charge", "elementary_charge"),
-    (r"standard\s+gravity", "standard_gravity"),
-    (r"(?:mass\s+of\s+(?:an?\s+|the\s+)?electron|electron\s+mass)", "electron_mass"),
-    (r"(?:mass\s+of\s+(?:an?\s+|the\s+)?proton|proton\s+mass)", "proton_mass"),
-    (r"(?:mass\s+of\s+(?:an?\s+|the\s+)?neutron|neutron\s+mass)", "neutron_mass"),
-    (r"(?:imperial|uk)\s+gallons?", "imperial_gallon"),
-    (r"(?:imperial|uk)\s+pints?", "imperial_pint"),
-    (r"(?:imperial|uk)\s+cups?", "imperial_cup"),
-    (r"(?:imperial|uk)\s+(?:fl(?:uid)?\.?\s*)(?:ounces?|oz)", "imperial_fluid_ounce"),
-    (r"us\s+(?=gallon|pint|cup|quart|fl|ton)", ""),
-    (r"fl(?:uid)?[\s._]+(?:ounces?|oz)", "fluid_ounce"),
-    (r"troy\s+(?:ounces?|oz)", "troy_ounce"),
-    (r"nautical\s+miles?", "nautical_mile"),
-    (r"light[\s-]+years?", "light_year"),
-    (r"light[\s-]+seconds?", "(speed_of_light*second)"),
-    (r"light[\s-]+minutes?", "(speed_of_light*minute)"),
-    (r"astronomical\s+units?", "astronomical_unit"),
-    (r"metric\s+tons?", "metric_ton"),
-    (r"short\s+tons?", "short_ton"),
-    (r"long\s+tons?", "long_ton"),
-    (r"(?:foot|ft)[\s-]+(?:pounds?|lbs?)", "foot_pound"),
-    (r"metric\s+horsepower", "metric_horsepower"),
-    (r"pounds?[\s-]+force", "force_pound"),
-    (r"electron[\s-]+volts?", "electron_volt"),
-    (r"(watt|kilowatt|megawatt|gigawatt)[\s-]+hours?", r"\1_hour"),
+# Wordings that joining the words with underscores doesn't turn into a name pint knows.
+_PHRASES = [(re.compile(pattern, re.I), name) for pattern, name in (
+    (r"(?<=[a-z])'s\b|\bthe\s+", ""),  # Planck's constant
+    (r"\bus\s+(?=gallon|pint|cup|quart|fl|ton)", ""),
+    (r"\buk\s+", "imperial "),
+    (r"\bfl\.", "fl"),
+    (r"\bmass\s+of\s+(?:an?\s+)?(electron|proton|neutron)\b", r"\1_mass"),
 )]
 
 _CURRENCIES = frozenset(
@@ -91,41 +117,58 @@ _CURRENCIES = frozenset(
     "dollar dollars euro euros yen rupee rupees yuan bitcoin".split()
 )
 
-_NUM = r"(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?"
+_NUM = fastmath.NUMBER
 _NAME = r"[^\W\d]\w*"
 _NUM_OR_NAME_RE = re.compile(rf"(?P<num>{_NUM})|(?P<name>{_NAME})")
+# Single letters are left out: they are symbols, and pint has constants such as N_A.
+_WORDS_RE = re.compile(r"[^\W\d]\w+(?:(?:\s+|-)[^\W\d]\w+)+")
 _FACTOR = rf"(?:{_NAME}|\([^()]*\))(?:\s*\^\s*-?\d+)?"
 _DENOMINATOR_RE = re.compile(rf"/\s*((?:{_NUM}\s*)?{_FACTOR}(?:\s+{_FACTOR})*)")
 _MIXED_RE = re.compile(rf"(?<=[A-Za-z])\s+(?={_NUM})")
 
 _TEMPERATURE_RE = re.compile(
-    r"^(?P<number>.*?)\s*(?P<degree>°|\bdeg(?:rees?)?|(?<=\d)deg(?:rees?)?)?\s*"
+    r"^(?P<number>.*?)\s*(?P<degree>°|(?<![A-Za-z])deg(?:rees?)?)?\s*"
     r"(?<![A-Za-z_])(?P<scale>celsius|centigrade|fahrenheit|kelvins?|rankine|[cfk])$", re.I
+)
+_DEGREE_SCALE_RE = re.compile(
+    r"(?:°\s*|(?<![A-Za-z])deg(?:rees?)?\s+)(?:(c|celsius|centigrade)|f|fahrenheit)\b", re.I
 )
 _SCALES = {"c": "degree_Celsius", "f": "degree_Fahrenheit", "k": "kelvin", "r": "degree_Rankine"}
 
-_ANGLES = frozenset({"radian", "degree", "revolution", "revolutions_per_minute", "revolutions_per_second"})
+_ANGULAR_RE = re.compile(r"\b(?:radian|degree|turn|revolutions_per_(?:minute|second))\b")
+
+
+def _pint_name(name):
+    for candidate in (name, name.lower()):
+        # Symbols of offset units can't take a prefix, which pint reports as its own error.
+        with contextlib.suppress(pint.UndefinedUnitError, pint.errors.OffsetUnitCalculusError):
+            if canonical := _registry.get_name(candidate):
+                return canonical
+    return None
 
 
 def _canonical_name(name):
-    """Pint's name for a unit, or an expression in pint's names."""
-    if name.lower() in _CURRENCIES:
-        raise InputError("can't convert currencies: exchange rates need live data")
     lower = name.lower()
-    if name in _ALIASES:
-        return _ALIASES[name]
-    for candidate in (name, lower):
-        try:
-            if canonical := _registry.get_name(candidate):
-                return canonical
-        except (pint.UndefinedUnitError, pint.errors.OffsetUnitCalculusError):
-            pass
-        if lower in _LOWERCASE_ALIASES:
-            return _LOWERCASE_ALIASES[lower]
-    if lower in _ALIASES:
-        return _ALIASES[lower]
+    if lower in _CURRENCIES:
+        raise InputError("can't convert currencies: exchange rates need live data")
+    if canonical := _TEMPERATURE_DIFFERENCES.get(lower) or _pint_name(name):
+        return canonical
     close = difflib.get_close_matches(lower, [u for u in dir(_registry) if len(u) > 2], n=1, cutoff=0.75)
     raise UnitError(f"unknown unit {name!r}" + (f"; did you mean {close[0]!r}?" if close else ""))
+
+
+def _join_words(m):
+    """Turn "nautical miles" into nautical_mile, taking the longest names that pint knows."""
+    words, joined = re.split(r"\s+|-", m.group()), []
+    while words:
+        for count in range(len(words), 1, -1):
+            if name := _pint_name("_".join(words[:count])):
+                joined.append(name)
+                del words[:count]
+                break
+        else:
+            joined.append(words.pop(0))
+    return " ".join(joined)
 
 
 def _split_number(text):
@@ -150,11 +193,11 @@ def _to_pint_syntax(text):
     text = re.sub(r"(?<=\d)\s*(?:''|\"|″)", " inch ", text)
     text = re.sub(r"(?<=\d)\s*['′]", " foot ", text)
     text = text.replace("**", "^").replace("²", "^2").replace("³", "^3")
-    text = re.sub(r"(?:°|\bdeg(?:rees?)?\s+|(?<=\d)deg(?:rees?)?\s+)(?:c|celsius|centigrade)\b", " degC", text, flags=re.I)
-    text = re.sub(r"(?:°|\bdeg(?:rees?)?\s+|(?<=\d)deg(?:rees?)?\s+)(?:f|fahrenheit)\b", " degF", text, flags=re.I)
+    text = _DEGREE_SCALE_RE.sub(lambda m: " degC" if m.group(1) else " degF", text)
     text = text.replace("°", " degree ")
     for pattern, name in _PHRASES:
         text = pattern.sub(name, text)
+    text = _WORDS_RE.sub(_join_words, text)
     text = re.sub(rf"\b(?:square|sq)\b\.?\s*({_NAME})", r"\1^2", text, flags=re.I)
     text = re.sub(rf"\b(?:cubic|cu)\b\.?\s*({_NAME})", r"\1^3", text, flags=re.I)
     text = re.sub(r"\s+squared\b", "^2", text, flags=re.I)
@@ -177,16 +220,25 @@ def _to_pint_syntax(text):
     return f"({number!r}) {rest}"
 
 
-def _parse(text):
-    """Parse a quantity such as "5 ft 3 in", or a unit, which counts as one of itself."""
-    if not text.strip():
-        raise UnitError("missing a quantity or unit")
+def _parse(text, source):
     try:
-        return _registry.Quantity(_registry.parse_expression(_to_pint_syntax(text)))
-    except (UnitError, InputError):
-        raise
+        return _registry.Quantity(_registry.parse_expression(source))
     except Exception as e:  # pint leaks tokenizer and arithmetic errors for malformed input
         raise UnitError(f"could not read {text!r} as a quantity: {e}") from e
+
+
+@contextlib.contextmanager
+def _parsed(*texts):
+    """Quantities for texts such as "5 ft 3 in"; a bare unit counts as one of itself.
+
+    Convert them inside the ``with``: pint counts a cycle as 1 and a revolution as 2*pi, so
+    without the context that is active there, 1 Hz comes out as 9.5 rpm."""
+    if not all(text.strip() for text in texts):
+        raise UnitError("missing a quantity or unit")
+    sources = [_to_pint_syntax(text) for text in texts]
+    contexts = ["rotation"] if any(map(_ANGULAR_RE.search, sources)) else []
+    with _registry.context(*contexts):
+        yield [_parse(text, source) for text, source in zip(texts, sources)]
 
 
 def _temperature(text):
@@ -208,45 +260,32 @@ def _temperature(text):
     return quantity, bool(m.group("degree")) or len(m.group("scale")) > 1
 
 
-def _has_unit(quantity, names):
-    return any(str(unit) in names for unit in quantity.units._units)
-
-
-def _ratio(quantity, target):
-    """How many of ``target`` make up ``quantity``."""
-    if quantity.dimensionality == (1 / target).dimensionality == {"[length]": 2}:
-        quantity = 1 / quantity  # fuel economy: L/100km to mpg
-    elif quantity.dimensionality == (1 / target).dimensionality == {"[length]": -2}:
-        quantity = 1 / quantity
-    ratio = (quantity / target).to("dimensionless").magnitude
-    # pint treats a cycle as 1 and a revolution as 2*pi, making 1 Hz come out as 9.5 rpm.
-    for side, other, factor in ((quantity, target, math.tau), (target, quantity, 1 / math.tau)):
-        if any(str(u).endswith("hertz") for u in side.units._units) and _has_unit(other, _ANGLES):
-            ratio *= factor
-    return ratio
+_OUNCE_RE = re.compile(r"(?<![A-Za-z])(?:oz|ounces?)\b", re.I)
 
 
 def _convert(value_text, target_text):
     source, target = _temperature(value_text), _temperature(target_text)
     if source and target:
         return source[0].to(target[0].units).magnitude
-    quantity, unit = _parse(value_text), _parse(target_text)
-    try:
-        return _ratio(quantity, unit)
-    except pint.DimensionalityError:
-        pass
-    # "8 oz to ml" means fluid ounces.
-    for q, u in ((value_text, target_text), (target_text, value_text)):
-        if re.search(r"\b(?:oz|ounces?)\b|\doz\b", q, re.I):
-            fluid = _parse(re.sub(r"(?<![A-Za-z])(?:oz|ounces?)\b", " fluid_ounce", q, flags=re.I))
-            try:
-                return _ratio(fluid, unit) if q is value_text else _ratio(quantity, fluid)
-            except pint.DimensionalityError:
-                pass
+    readings = [(value_text, target_text)]
+    if _OUNCE_RE.search(f"{value_text} {target_text}"):  # "8 oz to ml" means fluid ounces
+        readings += [(_OUNCE_RE.sub(" fluid_ounce", value_text), target_text),
+                     (value_text, _OUNCE_RE.sub(" fluid_ounce", target_text))]
+    dimensions = []
+    for reading in readings:
+        with _parsed(*reading) as (quantity, unit):
+            if quantity.is_compatible_with(unit):
+                return quantity.to(unit.units).magnitude / unit.magnitude
+            dimensions.append((quantity.dimensionality, unit.dimensionality))
+    source_dimension, target_dimension = dimensions[0]
     raise UnitError(
-        f"can't convert {value_text!r} ({quantity.dimensionality}) "
-        f"to {target_text!r} ({unit.dimensionality}): incompatible units"
+        f"can't convert {value_text!r} ({source_dimension}) "
+        f"to {target_text!r} ({target_dimension}): incompatible units"
     )
+
+
+def _label(target_text):
+    return _SPELLED_OUT.get(target_text, target_text)
 
 
 def convert(value_text, target_text):
@@ -255,18 +294,16 @@ def convert(value_text, target_text):
     Returns (numeric_value, target_text) so the caller can print e.g. "3.11 miles"
     using the unit label the user actually typed.
     """
-    return _convert(value_text, target_text), _SPELLED_OUT.get(target_text, target_text)
+    return _convert(value_text, target_text), _label(target_text)
 
 
-def split_mixed_target(target_text):
-    """The units of a target such as "feet and inches"; just one for an ordinary target."""
-    return [t for t in re.split(r"\s*(?:,|\+|&|\band\b)\s*", target_text.strip(), flags=re.I) if t]
-
-
-def convert_mixed(value_text, targets):
-    """Spread a quantity over several units, e.g. 180 cm over feet and inches.
+def convert_parts(value_text, target_text):
+    """Convert to a target that may name several units, e.g. 180 cm to "feet and inches".
 
     Returns [(value, label), ...], largest unit first, with whole numbers in all but the last."""
+    targets = [t for t in re.split(r"\s*(?:,|\+|&|\band\b)\s*", target_text.strip(), flags=re.I) if t]
+    if len(targets) < 2:
+        return [convert(value_text, target_text)]
     targets = sorted(targets, key=lambda t: _convert(t, targets[0]), reverse=True)
     # Counting in the smallest unit, rounded, avoids answers like 5 ft 12 in.
     remaining = float(f"{_convert(value_text, targets[-1]):.12g}")
@@ -275,8 +312,8 @@ def convert_mixed(value_text, targets):
     for target in targets[:-1]:
         size = float(f"{_convert(target, targets[-1]):.12g}")
         count, remaining = divmod(remaining, size)
-        parts.append((int(count), target))
-    parts.append((float(f"{remaining:.10g}"), targets[-1]))
+        parts.append((int(count), _label(target)))
+    parts.append((float(f"{remaining:.10g}"), _label(targets[-1])))
     if sign < 0:
         first = next((i for i, (count, _) in enumerate(parts) if count), 0)
         parts[first] = (-parts[first][0], parts[first][1])
@@ -290,10 +327,13 @@ def evaluate(text):
     A bare name, such as "speed of light", is just given in base units."""
     temperature = _temperature(text)
     if temperature and temperature[1]:
-        quantity = temperature[0]
-    else:
-        quantity = _parse(text)
-    if quantity.dimensionless and not _has_unit(quantity, _ANGLES) and len(quantity.units._units) != 1:
+        return _forms(temperature[0], text)
+    with _parsed(text) as (quantity,):
+        return _forms(quantity, text)
+
+
+def _forms(quantity, text):
+    if quantity.dimensionless and len(quantity.unit_items()) != 1:
         return [(quantity.to("dimensionless").magnitude, "")]
     base = quantity.to_base_units()
     if base.units == quantity.units:

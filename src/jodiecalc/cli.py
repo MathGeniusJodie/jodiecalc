@@ -12,9 +12,8 @@ import atexit
 import math
 import os
 import re
-import string
 import sys
-from typing import NamedTuple
+from collections import namedtuple
 
 from . import fastmath
 from ._lazy import lazy_import
@@ -30,6 +29,7 @@ except ImportError:
 # These dominate startup time, so they load on first use. Don't touch their attributes
 # at module level: that would trigger the import and undo the saving.
 sympy = lazy_import("sympy")
+mpmath = lazy_import("mpmath")
 algebra = lazy_import("jodiecalc.algebra")
 llm = lazy_import("jodiecalc.llm")
 phrases = lazy_import("jodiecalc.phrases")  # light, but compiles a lot of patterns
@@ -56,9 +56,6 @@ _KNOWN_COMMANDS = {
     "eval", "diff", "derivative", "integrate", "integral",
     "solve", "limit", "convert", "plot", "graph", "repl",
 }
-
-# The rest go through run_query, which interprets the text itself.
-_EXPR_COMMANDS = {"eval", "diff", "integrate", "solve", "limit"}
 
 _HISTORY_FILE = os.path.expanduser("~/.jodiecalc_history")
 
@@ -183,18 +180,26 @@ def _try_or_fallback(mode, text, compute, render=print_result, fallback_query=No
     return to_ans(result)
 
 
-class _Quantity(NamedTuple):
-    forms: list  # [(value, unit), ...], the same quantity in each
+# forms: [(value, unit), ...], the same quantity in each. Not a typing.NamedTuple because
+# importing typing would slow down every start.
+_Quantity = namedtuple("_Quantity", "forms")
+
+
+def _eval_fast(text, context, funcs):
+    """Evaluate and print plain arithmetic, or return None if it needs more than that."""
+    if context or funcs:
+        return None
+    try:
+        value = fastmath.evaluate(text)
+    except FastMathError:
+        return None
+    print(fastmath.format_number(value))
+    return value
 
 
 def run_eval(text, context=None, funcs=None):
-    if not context and not funcs:
-        try:
-            value = fastmath.evaluate(text)
-            print(fastmath.format_number(value))
-            return value
-        except FastMathError:
-            pass
+    if (value := _eval_fast(text, context, funcs)) is not None:
+        return value
     is_quantity = phrases.looks_like_quantity(text)
 
     def compute():
@@ -204,7 +209,7 @@ def run_eval(text, context=None, funcs=None):
             except UnitError:
                 pass
         try:
-            return algebra.do_eval(phrases.degrees_to_radians(text), context=context, funcs=funcs)
+            return algebra.do_eval(text, context=context, funcs=funcs)
         except AlgebraError as e:
             # Words that aren't maths may be units: "5 furlongs", "speed of light".
             try:
@@ -229,24 +234,22 @@ _BASE_RE = re.compile(
     r"^(?:convert\s+)?(.+?)\s+(?:in|to|into|as)\s+(?:(hex(?:adecimal)?|bin(?:ary)?|oct(?:al)?|dec(?:imal)?)|base\s+(\d+))$",
     re.I,
 )
-_BASE_FORMATS = {"h": "#x", "b": "#b", "o": "#o", "d": "d"}
+_NAMED_BASES = {"h": 16, "b": 2, "o": 8, "d": 10}
+_BASE_PREFIXES = {16: "0x", 2: "0b", 8: "0o", 10: ""}
 
 
-def run_base(text, name=None, base=None, context=None, funcs=None):
-    """Write an integer in hex, binary, octal or any base up to 36."""
-    digits = string.digits + string.ascii_lowercase
-    if base is not None and not 2 <= base <= len(digits):
-        raise InputError(f"base must be between 2 and {len(digits)}")
+def run_base(text, base, context=None, funcs=None):
+    """Write an integer in any base up to 36."""
+    if not 2 <= base <= 36:
+        raise InputError("base must be between 2 and 36")
     value = algebra.prepare_expr(text, context=context, funcs=funcs)
-    if name and name[0].lower() == "d" and value.is_number and not value.is_Integer:
+    if base == 10 and value.is_number and not value.is_Integer:
         return run_eval(f"N({text})", context=context, funcs=funcs)
     if not value.is_Integer:
         raise InputError(f"only whole numbers can be written in another base, got {text!r}")
-    if name:
-        print(format(int(value), _BASE_FORMATS[name[0].lower()]))
-    else:
-        _, *places = sympy.ntheory.digits(abs(int(value)), base)
-        print(f"{'-' if value < 0 else ''}{''.join(digits[d] for d in places)} (base {base})")
+    digits = mpmath.libmp.numeral(abs(int(value)), base)
+    prefix, suffix = (_BASE_PREFIXES[base], "") if base in _BASE_PREFIXES else ("", f" (base {base})")
+    print(f"{'-' if value < 0 else ''}{prefix}{digits}{suffix}")
     return value
 
 
@@ -456,17 +459,12 @@ def _split_convert_text(s):
 
 
 def run_convert(value_text, target_text):
-    def _compute():
-        targets = unitsmod.split_mixed_target(target_text)
-        if len(targets) > 1:
-            return unitsmod.convert_mixed(value_text, targets)
-        return [unitsmod.convert(value_text, target_text)]
-
     def _render(parts):
         print(" ".join(f"{fastmath.format_number(value)} {label}" for value, label in parts))
 
     return _try_or_fallback(
-        "convert", f"{value_text} to {target_text}", _compute, render=_render,
+        "convert", f"{value_text} to {target_text}",
+        lambda: unitsmod.convert_parts(value_text, target_text), render=_render,
         # An answer in several units isn't one number.
         to_ans=lambda parts: parts[0][0] if len(parts) == 1 else None,
     )
@@ -555,7 +553,7 @@ def _split_top_level(s):
 _PLOT_RE = re.compile(r"^(?:plot|graph)\b[:\s]*(.*)$", re.I)
 _DDX_WRAPPED_RE = re.compile(r"^d\s*/\s*d([a-zA-Z])\s*\((.*)\)\s*$", re.I)
 _DDX_BARE_RE = re.compile(r"^d\s*/\s*d([a-zA-Z])\s+(.*)$", re.I)
-_D2DX2_RE = re.compile(r"^d\s*\^?\s*(\d+)\s*/\s*d([a-zA-Z])\s*\^?\s*\1\s+(.*)$|^d\s*\^\s*(\d+)\s*/\s*d([a-zA-Z])\s*\^\s*\4\s*\((.*)\)$", re.I)
+_D2DX2_RE = re.compile(r"^d\s*\^?\s*(\d+)\s*/\s*d([a-zA-Z])\s*\^?\s*\1(?:\s+|(?=\())(.+)$", re.I)
 _NTH_DERIVATIVE_RE = re.compile(
     r"^(first|second|third|fourth|fifth|\d+(?:st|nd|rd|th))\s+derivative(?:\s+of)?\s+(.*)$", re.I
 )
@@ -625,13 +623,8 @@ def _run_plot_text(text, args, context=None, funcs=None):
     )
 
 
-_PLAIN_ARITHMETIC_RE = re.compile(r"[\d\s.+\-*/^()]+")
-
-
 def _interpret(text):
     """Translate English phrasing into notation, saying so when that took any guessing."""
-    if _PLAIN_ARITHMETIC_RE.fullmatch(text) and text.count("(") == text.count(")"):
-        return text.strip()
     cleaned = phrases.clean(text)
     rewritten = phrases.rewrite(cleaned)
     if rewritten != cleaned:
@@ -640,6 +633,9 @@ def _interpret(text):
 
 
 def run_query(text, args, context=None, funcs=None):
+    # Before anything else, so that plain arithmetic doesn't pay for loading the phrases.
+    if (value := _eval_fast(text, context, funcs)) is not None:
+        return value
     text = _interpret(text)
 
     if m := _PLOT_RE.match(text):
@@ -653,7 +649,7 @@ def run_query(text, args, context=None, funcs=None):
         return run_diff(m.group(2), m.group(1), context=context, funcs=funcs)
 
     if m := _D2DX2_RE.match(text):
-        order, var, expr = (g for g in m.groups() if g is not None)
+        order, var, expr = m.groups()
         return run_diff(expr, var, int(order), context=context, funcs=funcs)
 
     if m := _NTH_DERIVATIVE_RE.match(text):
@@ -702,8 +698,9 @@ def run_query(text, args, context=None, funcs=None):
         return run_solve(expr, var, context=context, funcs=funcs)
 
     if m := _BASE_RE.match(text):
-        base = m.group(3) and int(m.group(3))
-        return run_base(m.group(1), m.group(2), base, context=context, funcs=funcs)
+        expr, name, base = m.groups()
+        base = _NAMED_BASES[name[0].lower()] if name else int(base)
+        return run_base(expr, base, context=context, funcs=funcs)
 
     if m := _CONVERT_PREFIX_RE.match(text):
         if split := _split_convert_text(m.group(1)):
@@ -822,6 +819,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     command = _ALIASES.get(args.command, args.command)
 
+    def expr():
+        return _interpret(" ".join(args.expr))
+
     try:
         if command == "repl":
             return run_repl(parser)
@@ -830,20 +830,18 @@ def main(argv=None):
             if not text:
                 return run_repl(parser)
             run_query(text, args)
-        else:
-            expr = _interpret(" ".join(args.expr)) if command in _EXPR_COMMANDS else ""
-        if command == "eval":
-            run_eval(expr)
+        elif command == "eval":
+            run_eval(expr())
         elif command == "diff":
-            run_diff(expr, args.var, args.order)
+            run_diff(expr(), args.var, args.order)
         elif command in _TEXT_COMMANDS:
             run_query(f"{command} {' '.join(args.expr)}", args)
         elif command == "integrate":
-            run_integrate(expr, args.var, lower=args.lower, upper=args.upper)
+            run_integrate(expr(), args.var, lower=args.lower, upper=args.upper)
         elif command == "solve":
-            run_solve(expr, args.var)
+            run_solve(expr(), args.var)
         elif command == "limit":
-            run_limit(expr, args.var, args.point, args.direction)
+            run_limit(expr(), args.var, args.point, args.direction)
         elif command == "convert":
             if len(args.quantity) == 2:
                 run_convert(*map(phrases.clean, args.quantity))

@@ -29,7 +29,7 @@ def query(text, **kwargs):
     ("what is 5 plus 3 times 2?", 11), ("5 squared", 25), ("2 to the power of 10", 1024),
     ("square root of 16", 4), ("log base 2 of 8", 3), ("sin(30 degrees)", 0.5), ("sin(30°)", 0.5),
     ("√2 × √2", 2), ("2³", 8), ("|-5|", 5), ("2+2=", 4), ("SQRT(16)", 4), ("sin(pi/2", 1),
-    ("0xff + 1", 256), ("255 in hex", 255), ("5 km to m", 5000), ("12 in to cm", 30.48),
+    ("0xff + 1", 256), ("255 in hex", 255), ("5 km to m", 5000), ("5 hp", 5), ("5 miles", 5), ("12 in to cm", 30.48),
     ("how many feet in a mile", 5280), ("speed of light in m/s", 299792458),
     ("integrate x^2 dx from 0 to 3", 9), ("limit x->0 sin(x)/x", 1),
     ("limit of 1/x as x approaches 0 from the left", -math.inf), ("x1 + x2 - x1 - x2", 0),
@@ -46,6 +46,7 @@ def test_numeric(text, expected):
     ("2 gamma", 2 * sympy.Symbol("gamma")), ("gamma(5)", 24), ("xy", x * sympy.Symbol("y")),
     ("x1 + 2x2", sympy.Symbol("x1") + 2 * sympy.Symbol("x2")),
     ("diff f(x)*x", sympy.Function("f")(x) + x * sympy.Function("f")(x).diff(x)),
+    ("simplify x*sin(30°)", x / 2), ("diff x*sin(30 degrees)", sympy.Rational(1, 2)),
     ("divisors of 12", sympy.Tuple(1, 2, 3, 4, 6, 12)),
 ])
 def test_symbolic(text, expected):

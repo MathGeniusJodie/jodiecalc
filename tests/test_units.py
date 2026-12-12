@@ -63,6 +63,20 @@ def test_convert_incompatible_units_raises():
     ("2*pi rad", "degrees", 360),
     ("5 imperial gallons", "liters", 22.73045),
     ("3 min", "s", 180),
+    ("100 mbps", "MB/s", 12.5),  # not millibaud
+    ("5 pa", "Pa", 5),  # not picoyears
+    ("1 kHz^2", "rpm^2", 3.6e9),
+    ("1000 rpm + 5 Hz", "Hz", 1000 / 60 + 5),
+    ("5 Hz + 1000 rpm", "Hz", 1000 / 60 + 5),
+    ("5 N*m * 60 rpm", "W", 10 * math.pi),
+    ("3 nautical miles", "km", 5.556),
+    ("2 fl oz", "ml", 59.1470591),
+    ("10 foot-pounds", "J", 13.558179),
+    ("2 light seconds", "km", 599584.916),
+    ("planck's constant", "J s", 6.62607015e-34),
+    ("stefan-boltzmann constant", "W/m^2/K^4", 5.670374e-8),
+    ("mass of an electron", "kg", 9.1093837e-31),
+    ("3 quintals", "kg", 300),
     ("5 KM", "Miles", 3.106856),
     ("20°C", "°F", 68),
     ("98.6 degrees fahrenheit", "celsius", 37),
@@ -72,20 +86,26 @@ def test_convert(value, target, expected):
     assert units.convert(value, target)[0] == pytest.approx(expected, rel=1e-6)
 
 
-@pytest.mark.parametrize("value, targets, expected", [
-    ("182.88 cm", ["ft", "in"], [(6, "ft"), (0, "in")]),  # not 5 ft 12 in
-    ("182.88 cm", ["in", "ft"], [(6, "ft"), (0, "in")]),
-    ("10000 s", ["hours", "minutes", "seconds"], [(2, "hours"), (46, "minutes"), (40, "seconds")]),
-    ("-63 in", ["ft", "in"], [(-5, "ft"), (3, "in")]),
+@pytest.mark.parametrize("value, target, expected", [
+    ("182.88 cm", "ft and in", [(6, "ft"), (0, "in")]),  # not 5 ft 12 in
+    ("182.88 cm", "in, ft", [(6, "ft"), (0, "in")]),
+    ("10000 s", "hours, minutes and seconds", [(2, "hours"), (46, "minutes"), (40, "seconds")]),
+    ("-63 in", "ft + in", [(-5, "ft"), (3, "in")]),
+    ("1.5 GB", "gb and mb", [(1, "gigabytes"), (500, "megabytes")]),
 ])
-def test_convert_mixed(value, targets, expected):
-    assert units.convert_mixed(value, targets) == expected
+def test_convert_parts(value, target, expected):
+    assert units.convert_parts(value, target) == expected
 
 
 def test_unit_arithmetic():
     (value, label), (base, base_label) = units.evaluate("5 km + 3 miles")
     assert (value, label) == (pytest.approx(9.828032), "km")
     assert (base, base_label) == (pytest.approx(9828.032), "m")
+
+
+def test_angles_keep_the_unit_given():
+    assert units.evaluate("45 degrees") == [(45, "deg"), (pytest.approx(math.pi / 4), "rad")]
+    assert units.evaluate("60 rpm") == [(60, "rpm"), (pytest.approx(2 * math.pi), "rad/s")]
 
 
 def test_ambiguous_lowercase_bytes_are_spelled_out():
