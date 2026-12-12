@@ -1,4 +1,6 @@
 import math
+import subprocess
+import sys
 
 import pytest
 import sympy
@@ -72,7 +74,7 @@ def householder(text, order, start=None):
 def test_newton_matches_textbook_iteration():
     result = householder("x^2 = 2", 1, "1")
     assert sympy.simplify(result.step - (x - (x**2 - 2) / (2 * x))) == 0
-    assert [float(v) for v in result.iterates[:3]] == pytest.approx([1, 1.5, 17 / 12])
+    assert [float(v) for v in result.iteration.iterates[:3]] == pytest.approx([1, 1.5, 17 / 12])
 
 
 def test_halley_matches_textbook_formula():
@@ -84,8 +86,8 @@ def test_halley_matches_textbook_formula():
 @pytest.mark.parametrize("order", range(1, 6))
 def test_householder_converges_at_every_order(order):
     result = householder("x^3 - 2", order, "1")
-    assert result.converged
-    assert float(result.iterates[-1]) == pytest.approx(2 ** (1 / 3), abs=1e-14)
+    assert result.iteration.converged
+    assert float(result.iteration.iterates[-1]) == pytest.approx(2 ** (1 / 3), abs=1e-14)
 
 
 def test_householder_without_order_shows_orders_1_to_5_and_no_iterates(capsys):
@@ -138,12 +140,37 @@ def test_integrate_subcommand_understands_range(capsys):
 def test_householder_is_stable_at_a_root_with_fractional_powers(order):
     # x^(3/2) = -4 has only complex roots; simplify() used to make the step 0/0 there.
     result = householder("x^2/sqrt(x)+4", order, "-1+2i")
-    assert result.converged
-    assert abs(complex(result.iterates[-1]) ** 1.5 + 4) < 1e-12
+    assert result.iteration.converged
+    assert abs(complex(result.iteration.iterates[-1]) ** 1.5 + 4) < 1e-12
 
 
 @pytest.mark.parametrize("start", ["1", "2", "1.001"])
 def test_newton_handles_repeated_root(start):
     result = householder("x^2 - 2x + 1", 1, start)
-    assert result.converged
-    assert float(result.iterates[-1]) == pytest.approx(1, abs=1e-12)
+    assert result.iteration.converged
+    assert float(result.iteration.iterates[-1]) == pytest.approx(1, abs=1e-12)
+
+
+def test_session_variables_reach_bounds_everywhere():
+    context = {"a": sympy.Integer(2)}
+    assert query("integrate x from 0 to a", context=context) == 2
+    assert query("limit x^2 as x -> a", context=context) == 4
+
+
+def test_explicit_variable_overrides_imaginary_unit():
+    i = sympy.Symbol("i")
+    assert query("diff i^2 for i") == 2 * i
+    assert query("integrate i^2 from i=0 to 1") == sympy.Rational(1, 3)
+
+
+def test_integrate_flag_combines_with_range_text(capsys):
+    assert cli.main(["integrate", "x*y from 0 to 2", "--var", "x"]) == 0
+    assert capsys.readouterr().out.strip() == "2⋅y"
+
+
+def test_repl_plot_does_not_load_sympy():
+    code = (
+        "import sys, jodiecalc.cli as c; c._setup_history = lambda: None; c.main([]); "
+        "assert 'sympy.core' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", code], input="plot x^2\nexit\n", text=True, check=True, capture_output=True)

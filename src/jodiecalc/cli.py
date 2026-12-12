@@ -36,6 +36,7 @@ _FALLBACK_TRIGGERS = (AlgebraError, UnitError)
 _ALIASES = {"derivative": "diff", "integral": "integrate", "graph": "plot"}
 # Commands that take no flags: everything, including clauses like "from 0 to 5", is in the text.
 _TEXT_COMMANDS = {
+    "simplify": "simplify an expression",
     "factor": "factor a polynomial or an integer, e.g. 'x^2 - 4' or 360",
     "expand": "expand an expression, e.g. '(x+1)^3'",
     "series": "Taylor series, e.g. 'sin(x)' or 'ln(x) at 1 order 4'",
@@ -48,7 +49,7 @@ _TEXT_COMMANDS = {
 _KNOWN_COMMANDS = {
     *_TEXT_COMMANDS,
     "eval", "diff", "derivative", "integrate", "integral",
-    "simplify", "solve", "limit", "convert", "plot", "graph", "repl",
+    "solve", "limit", "convert", "plot", "graph", "repl",
 }
 
 _HISTORY_FILE = os.path.expanduser("~/.jodiecalc_history")
@@ -80,9 +81,6 @@ def build_parser():
     sp.add_argument("--var", default=None)
     sp.add_argument("--lower", default=None, help="lower bound, for a definite integral")
     sp.add_argument("--upper", default=None, help="upper bound, for a definite integral")
-
-    sp = sub.add_parser("simplify", help="simplify an expression")
-    sp.add_argument("expr", nargs="+")
 
     sp = sub.add_parser("solve", help="solve an equation, or comma-separated system, for one or more variables")
     sp.add_argument("expr", nargs="+", help="e.g. 'x^2 - 4 = 0' or 'x+y=3, x-y=1'")
@@ -151,10 +149,11 @@ def _fallback_query(text, var=None, order=None):
     return f"{text} {' '.join(extra)}" if extra else text
 
 
-def _try_or_fallback(mode, text, compute, render=print_result, fallback_query=None):
+def _try_or_fallback(mode, text, compute, render=print_result, fallback_query=None, to_ans=lambda r: r):
     """Run compute(), rendering and returning its result -- or, if the algebra layer
     can't handle it, fall through to the LLM and return that (already-printed) text.
-    The return value lets REPL callers bind ``ans`` to whatever was just produced."""
+    The return value lets REPL callers bind ``ans`` to whatever was just produced;
+    ``to_ans`` picks that out of a computed result that isn't itself a plain value."""
     try:
         result = compute()
     except _FALLBACK_TRIGGERS:
@@ -162,7 +161,7 @@ def _try_or_fallback(mode, text, compute, render=print_result, fallback_query=No
         print(text_result)
         return text_result
     render(result)
-    return result
+    return to_ans(result)
 
 
 def run_eval(text, context=None, funcs=None):
@@ -184,6 +183,11 @@ def run_diff(text, var=None, order=1, context=None, funcs=None):
 
 
 def run_integrate(text, var=None, context=None, funcs=None, lower=None, upper=None):
+    if lower is None and upper is None:
+        text, range_var, bounds = _split_range(text)
+        text, clause_var = _split_var_clause(text)
+        var = var or clause_var or range_var
+        lower, upper = bounds or (None, None)
     fallback_query = _fallback_query(text, var)
     if lower is not None:
         fallback_query = f"{fallback_query} from {lower} to {upper}"
@@ -212,12 +216,12 @@ def run_expand(text, context=None, funcs=None):
 
 
 def run_series(text, point="0", order=5, context=None, funcs=None):
-    result = _try_or_fallback(
+    return _try_or_fallback(
         "series", text, lambda: algebra.do_series(text, point, order, context=context, funcs=funcs),
         fallback_query=f"{text} around {point} to order {order}",
+        # Show the O(...) term, but leave it out of `ans` so that can be evaluated or plotted.
+        to_ans=lambda series: series.removeO(),
     )
-    # Show the O(...) term, but leave it out of `ans` so that can be evaluated or plotted.
-    return result.removeO() if isinstance(result, sympy.Expr) else result
 
 
 def run_sum(text, var, lower, upper, context=None, funcs=None):
@@ -234,25 +238,21 @@ def run_inverse(text, context=None, funcs=None):
         for branch in branches:
             print(sympy.pretty(sympy.Eq(sympy.Symbol(f"f⁻¹({sym})"), branch, evaluate=False)))
 
-    result = _try_or_fallback(
-        "inverse", text, lambda: algebra.do_inverse(text, context=context, funcs=funcs), render=_render
-    )
-    if isinstance(result, tuple):
+    def _to_ans(result):
         _, branches = result
         return branches[0] if len(branches) == 1 else None
-    return result
 
-
-def _format_iterate(value):
-    value = complex(value)
-    return f"{value.real:.15g}" if value.imag == 0 else f"{value:.15g}"
+    return _try_or_fallback(
+        "inverse", text, lambda: algebra.do_inverse(text, context=context, funcs=funcs),
+        render=_render, to_ans=_to_ans,
+    )
 
 
 def _render_householder(result):
     sym = result.sym
     for n, derivative in enumerate(result.derivatives, 1):
-        name = f"f{chr(39) * n}({sym})" if n <= 3 else f"f⁽{'⁰¹²³⁴⁵⁶⁷⁸⁹'[n]}⁾({sym})"
-        print(sympy.pretty(sympy.Eq(sympy.Symbol(name), derivative, evaluate=False)))
+        primes = "'" * n if n <= 3 else f"⁽{'⁰¹²³⁴⁵⁶⁷⁸⁹'[n]}⁾"
+        print(sympy.pretty(sympy.Eq(sympy.Symbol(f"f{primes}({sym})"), derivative, evaluate=False)))
     for method in result.methods:
         print()
         if len(result.methods) > 1:
@@ -263,25 +263,27 @@ def _render_householder(result):
             continue
         step = method.step.subs(sym, sympy.Symbol(f"{sym}ₙ"))
         print(sympy.pretty(sympy.Eq(sympy.Symbol(f"{sym}ₙ₊₁"), step, evaluate=False)))
-        if method.iterates:
-            start, last = _format_iterate(method.iterates[0]), _format_iterate(method.iterates[-1])
-            steps = len(method.iterates) - 1
-            print(f"~ {last}  ({steps} steps from {start})" if method.converged
+        if method.iteration:
+            iterates, converged = method.iteration
+            start, last = (fastmath.format_number(complex(v), digits=15) for v in (iterates[0], iterates[-1]))
+            print(f"~ {last}  ({len(iterates) - 1} steps from {start})" if converged
                   else f"did not converge from {start}")
 
 
 def run_householder(text, orders, start=None, context=None, funcs=None):
-    result = _try_or_fallback(
+    def _to_ans(result):
+        if len(result.methods) > 1:
+            return None
+        iteration = result.methods[0].iteration
+        return sympy.sympify(iteration.iterates[-1]) if iteration and iteration.converged else None
+
+    return _try_or_fallback(
         "householder", text,
         lambda: algebra.do_householder(text, orders, start, context=context, funcs=funcs),
-        render=_render_householder,
+        render=_render_householder, to_ans=_to_ans,
         fallback_query=f"iteration formula for a root of {text} by Householder's method of order "
                        + ", ".join(map(str, orders)) + (f", starting from {start}" if start else ""),
     )
-    if isinstance(result, str):
-        return result
-    roots = [m.iterates[-1] for m in result.methods if m.converged]
-    return sympy.sympify(roots[0]) if len(result.methods) == 1 and roots else None
 
 
 def _render_solve(result):
@@ -370,12 +372,11 @@ def run_convert(value_text, target_text):
         value, label = pair
         print(f"{fastmath.format_number(value)} {label}")
 
-    result = _try_or_fallback(
+    return _try_or_fallback(
         "convert", f"{value_text} to {target_text}",
         lambda: unitsmod.convert(value_text, target_text),
-        render=_render,
+        render=_render, to_ans=lambda pair: pair[0],
     )
-    return result[0] if isinstance(result, tuple) else result
 
 
 class _RenderedPlot(Exception):
@@ -443,10 +444,6 @@ def _split_var_clause(s, multi=False):
     return (s[: m.start()].strip(), m.group(1)) if m else (s.strip(), None)
 
 
-def _split_solve_var_clause(s):
-    return _split_var_clause(s, multi=True)
-
-
 def _split_top_level(s):
     parts, depth, cur = [], 0, ""
     for tok in re.split(r"(\(|\)|,|\band\b)", s, flags=re.I):
@@ -461,8 +458,6 @@ def _split_top_level(s):
         parts.append(cur.strip())
     return parts or [s.strip()]
 
-
-_split_functions = _split_top_level
 
 _PLOT_RE = re.compile(r"^(?:plot|graph)\b[:\s]*(.*)$", re.I)
 _DDX_WRAPPED_RE = re.compile(r"^d\s*/\s*d([a-zA-Z])\s*\((.*)\)\s*$", re.I)
@@ -550,11 +545,7 @@ def run_query(text, args, context=None, funcs=None):
         return run_diff(expr, var, context=context, funcs=funcs)
 
     if m := _INTEGRATE_RE.match(text):
-        expr, range_var, bounds = _split_range(m.group(1))
-        expr, var = _split_var_clause(expr)
-        var = var or range_var
-        lower, upper = bounds or (None, None)
-        return run_integrate(expr, var, context=context, funcs=funcs, lower=lower, upper=upper)
+        return run_integrate(m.group(1), context=context, funcs=funcs)
 
     if m := _SIMPLIFY_RE.match(text):
         return run_simplify(m.group(1), context=context, funcs=funcs)
@@ -622,7 +613,9 @@ _FUNC_DEF_RE = re.compile(r"^([a-zA-Z_]\w*)\(\s*([a-zA-Z_]\w*(?:\s*,\s*[a-zA-Z_]
 
 
 def _is_bindable(value):
-    # Numbers are checked first so that plain arithmetic never loads sympy.
+    # Plain arithmetic gives a number and plots give None, neither of which should load sympy.
+    if value is None:
+        return False
     return isinstance(value, (int, float, complex)) or isinstance(value, sympy.Basic)
 
 
@@ -714,12 +707,8 @@ def main(argv=None):
             run_diff(expr, args.var, args.order)
         elif command in _TEXT_COMMANDS:
             run_query(f"{command} {expr}", args)
-        elif command == "integrate" and args.var is args.lower is args.upper is None:
-            run_query(f"integrate {expr}", args)
         elif command == "integrate":
             run_integrate(expr, args.var, lower=args.lower, upper=args.upper)
-        elif command == "simplify":
-            run_simplify(expr)
         elif command == "solve":
             run_solve(expr, args.var)
         elif command == "limit":

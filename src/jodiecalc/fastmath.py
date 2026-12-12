@@ -208,22 +208,20 @@ def function_of_x(text):
     Calling it raises ``DomainError`` where the expression is undefined, and any other
     ``FastMathError`` if the expression is something this parser can't handle."""
     tokens = _tokenize(text)
-    if not tokens:
-        raise FastMathError("empty expression")
     if ("OP", "%") in tokens:
         # Our % truncates (fmod) but sympy's floors, so they'd plot differently for x < 0.
         raise FastMathError("% is left to sympy when plotting")
     return lambda x: _run(tokens, {**CONSTANTS, "x": x})
 
 
-def format_number(val):
+def format_number(val, digits=10):
     """Render a number the way a calculator should: no ``9.0``, no float noise."""
     if isinstance(val, complex):
         if abs(val.imag) < 1e-12:
-            return format_number(val.real)
-        re_part = format_number(val.real) if abs(val.real) >= 1e-12 else "0"
+            return format_number(val.real, digits)
+        re_part = format_number(val.real, digits) if abs(val.real) >= 1e-12 else "0"
         sign = "+" if val.imag >= 0 else "-"
-        return f"{re_part} {sign} {format_number(abs(val.imag))}i"
+        return f"{re_part} {sign} {format_number(abs(val.imag), digits)}i"
     if isinstance(val, float):
         if math.isinf(val):
             return "inf" if val > 0 else "-inf"
@@ -231,5 +229,5 @@ def format_number(val):
             return "nan"
         if val.is_integer() and abs(val) < 1e16:
             return str(int(val))
-        return f"{val:.10g}"
+        return f"{val:.{digits}g}"
     return str(val)

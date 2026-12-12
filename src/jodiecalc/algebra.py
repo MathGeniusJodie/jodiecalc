@@ -1,10 +1,12 @@
 """Sympy-backed algebra: parsing, simplify, diff, integrate, solve."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import NamedTuple
 
 import mpmath
 import sympy
+from sympy.core.random import verify_numerically
 from sympy.parsing.sympy_parser import (
     convert_xor,
     implicit_multiplication_application,
@@ -12,20 +14,31 @@ from sympy.parsing.sympy_parser import (
     standard_transformations,
 )
 
-from .errors import AlgebraError, InputError
+from .errors import AlgebraError, CalcError, InputError
 
 __all__ = [
     "AlgebraError", "to_sympy", "resolve_var", "substitute_context", "substitute_functions",
     "resolve_working_var", "prepare_expr", "do_simplify", "do_diff", "do_integrate", "do_solve",
     "do_solve_system", "do_eval", "do_limit", "do_define", "do_factor", "do_expand", "do_series",
     "do_sum", "do_inverse", "do_householder", "Householder",
-    "HouseholderMethod",
+    "HouseholderMethod", "Iteration",
 ]
 
 _TRANSFORMATIONS = standard_transformations + (implicit_multiplication_application, convert_xor)
 
 # Prevents implicit multiplication from splitting "ans" into a*n*s.
 _LOCAL_DICT = {"ln": sympy.log, "e": sympy.E, "i": sympy.I, "ans": sympy.Symbol("ans")}
+
+
+@contextmanager
+def _sympy_errors():
+    """Report whatever sympy raises as an AlgebraError, leaving our own errors alone."""
+    try:
+        yield
+    except CalcError:
+        raise
+    except Exception as e:
+        raise AlgebraError(str(e)) from e
 
 
 def to_sympy(text, funcs=None, var=None):
@@ -101,11 +114,11 @@ def substitute_functions(expr, funcs):
 
 def prepare_expr(text, context=None, funcs=None, protect=None):
     """Parse text to sympy, expand user functions, and fold in context (if given)."""
-    expr = substitute_functions(to_sympy(text, funcs), funcs)
-    return substitute_context(expr, context, protect=protect) if context else expr
+    return substitute_context(_prepare(text, funcs), context, protect=protect)
 
 
-_prepare = lambda text, funcs: substitute_functions(to_sympy(text, funcs), funcs)
+def _prepare(text, funcs, var=None):
+    return substitute_functions(to_sympy(text, funcs, var=var), funcs)
 
 
 def do_define(body_text, params, context=None, funcs=None):
@@ -135,21 +148,17 @@ def resolve_working_var(expr, var, context):
 
 
 def do_simplify(text, context=None, funcs=None):
-    try:
+    with _sympy_errors():
         return sympy.simplify(prepare_expr(text, context=context, funcs=funcs))
-    except Exception as e:
-        raise AlgebraError(str(e)) from e
 
 
 do_eval = do_simplify
 
 
 def do_diff(text, var=None, order=1, context=None, funcs=None):
-    sym, expr = resolve_working_var(_prepare(text, funcs), var, context)
-    try:
+    sym, expr = resolve_working_var(_prepare(text, funcs, var), var, context)
+    with _sympy_errors():
         return sympy.diff(expr, sym, order)
-    except Exception as e:
-        raise AlgebraError(str(e)) from e
 
 
 _INF_ALIASES = {
@@ -158,9 +167,9 @@ _INF_ALIASES = {
 }
 
 
-def _parse_bound_value(text):
+def _parse_bound_value(text, context=None, funcs=None):
     text = str(text).strip()
-    return _INF_ALIASES.get(text.lower()) or to_sympy(text)
+    return _INF_ALIASES.get(text.lower()) or prepare_expr(text, context=context, funcs=funcs)
 
 
 def _evaluate_numerically(expr):
@@ -178,19 +187,19 @@ def _evaluate_numerically(expr):
 def do_integrate(text, var=None, context=None, funcs=None, lower=None, upper=None):
     if (lower is None) != (upper is None):
         raise AlgebraError("a definite integral needs both a lower and an upper bound")
-    sym, expr = resolve_working_var(_prepare(text, funcs), var, context)
-    try:
-        bounds = (sym, _parse_bound_value(lower), _parse_bound_value(upper)) if lower is not None else sym
+    sym, expr = resolve_working_var(_prepare(text, funcs, var), var, context)
+    with _sympy_errors():
+        bounds = sym if lower is None else (
+            sym, _parse_bound_value(lower, context, funcs), _parse_bound_value(upper, context, funcs)
+        )
         result = sympy.integrate(expr, bounds)
-    except Exception as e:
-        raise AlgebraError(str(e)) from e
     if result is sympy.nan:
         raise InputError("this integral does not converge")
-    if result.has(sympy.Integral) and lower is not None and not result.free_symbols:
+    if not result.has(sympy.Integral):
+        return result
+    if lower is not None and not result.free_symbols:
         return _evaluate_numerically(sympy.Integral(expr, bounds))
-    if result.has(sympy.Integral):
-        raise AlgebraError("sympy could not evaluate this integral in closed form")
-    return result
+    raise AlgebraError("sympy could not evaluate this integral in closed form")
 
 
 _RELATIONAL_OPS = (
@@ -201,13 +210,13 @@ _RELATIONAL_OPS = (
 )
 
 
-def _parse_equation(text, funcs=None):
+def _parse_equation(text, funcs=None, var=None):
     text = text.strip()
     for op, rel in _RELATIONAL_OPS:
         if op in text:
             lhs, rhs = text.split(op, 1)
-            return rel(_prepare(lhs, funcs), _prepare(rhs, funcs))
-    return sympy.Eq(_prepare(text, funcs), sympy.S.Zero)
+            return rel(_prepare(lhs, funcs, var), _prepare(rhs, funcs, var))
+    return sympy.Eq(_prepare(text, funcs, var), sympy.S.Zero)
 
 
 def _try_numeric_solve(eq, sym):
@@ -230,7 +239,7 @@ def _try_numeric_solve(eq, sym):
 
 
 def do_solve(text, var=None, context=None, funcs=None):
-    eq = _parse_equation(text, funcs)
+    eq = _parse_equation(text, funcs, var)
     sym, eq = resolve_working_var(eq, var, context)
     try:
         solutions = sympy.solve(eq, sym)
@@ -261,73 +270,60 @@ def do_solve_system(texts, var_names=None, context=None, funcs=None):
         syms = sorted(free, key=lambda s: s.name)
     if not syms:
         raise AlgebraError("no variables to solve for")
-    try:
-        solutions = sympy.solve(eqs, syms, dict=True)
-    except Exception as e:
-        raise AlgebraError(str(e)) from e
-    return syms, solutions
+    with _sympy_errors():
+        return syms, sympy.solve(eqs, syms, dict=True)
 
 
-def _parse_limit_point(text):
+def _parse_limit_point(text, context, funcs):
     text = text.strip()
     direction = None
     if len(text) > 1 and text[-1] in "+-":
         direction = text[-1]
         text = text[:-1].strip()
-    return _parse_bound_value(text), direction
+    return _parse_bound_value(text, context, funcs), direction
 
 
 def do_limit(text, var=None, point=None, direction=None, context=None, funcs=None):
     if not point:
         raise AlgebraError("a limit point is required, e.g. 'as x -> 0' or --point 0")
-    sym, expr = resolve_working_var(_prepare(text, funcs), var, context)
-    pt, point_dir = _parse_limit_point(str(point))
-    try:
+    sym, expr = resolve_working_var(_prepare(text, funcs, var), var, context)
+    pt, point_dir = _parse_limit_point(str(point), context, funcs)
+    with _sympy_errors():
         return sympy.limit(expr, sym, pt, dir=direction or point_dir or "+-")
-    except Exception as e:
-        raise AlgebraError(str(e)) from e
 
 
 def do_factor(text, context=None, funcs=None):
     """Factor a polynomial, or an integer into primes."""
     expr = prepare_expr(text, context=context, funcs=funcs)
-    try:
+    with _sympy_errors():
         if not expr.is_Integer:
             return sympy.factor(expr)
         # Not factorint(visual=True): it writes every exponent out, even 1.
         powers = [sympy.Pow(p, k, evaluate=False) if k > 1 else sympy.Integer(p)
                   for p, k in sympy.factorint(expr).items()]
         return sympy.Mul(*powers, evaluate=False)
-    except Exception as e:
-        raise AlgebraError(str(e)) from e
 
 
 def do_expand(text, context=None, funcs=None):
-    try:
+    with _sympy_errors():
         return sympy.expand(prepare_expr(text, context=context, funcs=funcs))
-    except Exception as e:
-        raise AlgebraError(str(e)) from e
 
 
 def do_series(text, point="0", order=5, context=None, funcs=None):
     """Taylor/Laurent series with terms up to and including degree ``order``."""
     sym, expr = resolve_working_var(_prepare(text, funcs), None, context)
-    try:
-        return sympy.series(expr, sym, _parse_bound_value(point), order + 1)
-    except Exception as e:
-        raise AlgebraError(str(e)) from e
+    with _sympy_errors():
+        return sympy.series(expr, sym, _parse_bound_value(point, context, funcs), order + 1)
 
 
 def do_sum(text, lower, upper, var=None, context=None, funcs=None):
-    expr = substitute_functions(to_sympy(text, funcs, var=var), funcs)
+    expr = _prepare(text, funcs, var)
     if not var and not expr.free_symbols:
         raise AlgebraError("no summation variable; specify one, e.g. 'from k=1 to 10'")
     sym, expr = resolve_working_var(expr, var, context)
-    lo, hi = (substitute_context(_parse_bound_value(b), context) for b in (lower, upper))
-    try:
+    lo, hi = (_parse_bound_value(b, context, funcs) for b in (lower, upper))
+    with _sympy_errors():
         result = sympy.summation(expr, (sym, lo, hi))
-    except Exception as e:
-        raise AlgebraError(str(e)) from e
     # A Piecewise holds a closed form plus the condition it needs, e.g. a geometric series.
     if not result.has(sympy.Sum) or result.has(sympy.Piecewise):
         return result
@@ -347,10 +343,8 @@ def do_inverse(text, context=None, funcs=None):
     """Return (variable, branches) for the inverse function; x^2 has two branches, for example."""
     sym, expr = resolve_working_var(_prepare(text, funcs), None, context)
     x, y = sympy.Dummy("x", real=True), sympy.Dummy("y", real=True)
-    try:
+    with _sympy_errors():
         branches = sympy.solve(expr.subs(sym, x) - y, x)
-    except Exception as e:
-        raise AlgebraError(str(e)) from e
     # Odd roots also give complex branches; only show those if there is nothing else.
     branches = [b for b in branches if not b.has(sympy.I)] or branches
     if not branches:
@@ -358,11 +352,15 @@ def do_inverse(text, context=None, funcs=None):
     return sym, [b.subs(y, sym) for b in branches]
 
 
+class Iteration(NamedTuple):
+    iterates: list  # starting with the starting point
+    converged: bool
+
+
 class HouseholderMethod(NamedTuple):
     order: int
     step: sympy.Expr | None  # the next iterate, as an expression in sym; None if undefined
-    iterates: list  # empty unless a starting point was given
-    converged: bool
+    iteration: Iteration | None = None  # None unless a starting point was given
 
 
 class Householder(NamedTuple):
@@ -375,41 +373,54 @@ _MAX_ITERATIONS = 60
 _MAX_HOUSEHOLDER_ORDER = 8
 
 
-def _householder_step(f, sym, order):
-    """The next iterate, sym + d*(1/f)^(d-1)/(1/f)^(d), or None if that is undefined.
+def _householder_steps(f, sym, max_order):
+    """The next iterate, sym + d*(1/f)^(d-1)/(1/f)^(d), for d = 1..max_order; None where undefined.
 
     Uses (1/f)^(n) = P_n / f^(n+1) with polynomials P_n in f and its derivatives. Cancelling
     the powers of f by hand matters: 1/f blows up at the root, and leaving that to
-    simplify() can produce a formula that is 0/0 exactly where we want to converge."""
-    previous, current = None, sympy.Integer(1)
-    for n in range(order):
+    simplify() can produce a formula that is 0/0 exactly where we want to converge. The
+    recurrence, rather than sympy.diff, gives the P_n for every order in one pass."""
+    f_prime = sympy.diff(f, sym)
+    current = sympy.Integer(1)
+    steps = []
+    for order in range(1, max_order + 1):
         previous, current = current, sympy.expand(
-            sympy.diff(current, sym) * f - (n + 1) * sympy.diff(f, sym) * current
+            sympy.diff(current, sym) * f - order * f_prime * current
         )
-    if sympy.simplify(current) == 0:
-        return None
-    return sym + order * f * previous / current
+        # The random-point check rules out most cases without a slow simplify().
+        undefined = verify_numerically(current, 0) and sympy.simplify(current) == 0
+        steps.append(None if undefined else sym + order * f * previous / current)
+    return steps
+
+
+def _tidy(step):
+    """The shortest of the formula as built and its factored and cancelled forms.
+
+    simplify() is barely shorter and takes seconds at high orders with trig functions."""
+    return min(sympy.factor(step), sympy.cancel(step), step, key=sympy.count_ops)
 
 
 def _iterate(f, step, sym, start):
-    # Not sympy.nsolve/mpmath.findroot: they return only the root, and the iterates are the point.
+    # Not a library solver: sympy.nsolve and mpmath.findroot return only the root, not how many
+    # steps it took, and mpmath's iterative solvers stop at order 2.
     f, step = (sympy.lambdify(sym, e, modules="mpmath") for e in (f, step))
     xs, converged = [start], False
     # Extra digits absorb the cancellation in f near a repeated root.
     with mpmath.workdps(50):
         try:
             while not converged and len(xs) <= _MAX_ITERATIONS:
-                if f(xs[-1]) == 0:
+                old = xs[-1]
+                if f(old) == 0:
                     converged = True
                     break
-                new = step(xs[-1])
+                new = step(old)
                 if not abs(new) < 1e100:  # also catches nan
                     break
-                converged = abs(new - xs[-1]) <= 1e-14 * max(1, abs(new))
                 xs.append(new)
+                converged = abs(new - old) <= 1e-14 * max(1, abs(new))
         except (ZeroDivisionError, ValueError, OverflowError):
             pass
-    return [+x for x in xs], converged  # unary + rounds back to normal precision
+    return Iteration([+x for x in xs], converged)  # unary + rounds back to normal precision
 
 
 def do_householder(text, orders, start=None, context=None, funcs=None):
@@ -424,23 +435,22 @@ def do_householder(text, orders, start=None, context=None, funcs=None):
     f = eq.lhs - eq.rhs
     x0 = None
     if start is not None:
-        x0 = substitute_context(_parse_bound_value(start), context).evalf()
+        x0 = _parse_bound_value(start, context, funcs).evalf()
         if not x0.is_number or not x0.is_finite:
             raise InputError(f"the starting point must be a finite number, got {start!r}")
         if unknown := f.free_symbols - {sym}:
             names = ", ".join(sorted(s.name for s in unknown))
             raise InputError(f"can't iterate from {start} without a value for {names}")
-        x0 = sympy.lambdify([], x0, modules="mpmath")()
-    try:
+        x0 = mpmath.mpmathify(x0)
+    with _sympy_errors():
         derivatives = [sympy.diff(f, sym, n) for n in range(1, max(orders) + 1)]
+        steps = _householder_steps(f, sym, max(orders))
         methods = []
         for order in orders:
-            step = _householder_step(f, sym, order)
+            step = steps[order - 1]
             if step is None:
-                methods.append(HouseholderMethod(order, None, [], False))
-                continue
-            iterates, converged = ([], False) if x0 is None else _iterate(f, step, sym, x0)
-            methods.append(HouseholderMethod(order, sympy.simplify(step), iterates, converged))
-    except Exception as e:
-        raise AlgebraError(str(e)) from e
+                methods.append(HouseholderMethod(order, None))
+            else:
+                iteration = None if x0 is None else _iterate(f, step, sym, x0)
+                methods.append(HouseholderMethod(order, _tidy(step), iteration))
     return Householder(sym, derivatives, methods)
