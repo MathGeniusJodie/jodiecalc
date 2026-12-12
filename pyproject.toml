@@ -5,6 +5,7 @@ description = "A Wolfram-Alpha style calculator CLI: fast arithmetic, sympy alge
 requires-python = ">=3.10"
 dependencies = [
     "sympy>=1.12",
+    "mpmath",  # already required by sympy; we also use it directly
 ]
 
 [project.scripts]

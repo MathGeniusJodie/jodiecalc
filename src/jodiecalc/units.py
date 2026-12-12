@@ -17,6 +17,8 @@ from sympy.parsing.sympy_parser import (
     standard_transformations,
 )
 
+from .errors import UnitError
+
 __all__ = ["UnitError", "convert"]
 
 _TRANSFORMATIONS = standard_transformations + (implicit_multiplication_application, convert_xor)
@@ -26,10 +28,6 @@ _UNIT_DICT.update({
     "lb": u.pound, "lbs": u.pound,
     "mph": u.mile / u.hour, "kph": u.km / u.hour, "fps": u.foot / u.second,
 })
-
-
-class UnitError(Exception):
-    pass
 
 
 def _fix_keywords(text):

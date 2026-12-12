@@ -8,11 +8,9 @@ from __future__ import annotations
 import math
 import re
 
-__all__ = ["FastMathError", "evaluate", "format_number"]
+from .errors import DomainError, FastMathError
 
-
-class FastMathError(Exception):
-    """Raised whenever the expression can't be (or wasn't) evaluated by the fast path."""
+__all__ = ["FastMathError", "evaluate", "function_of_x", "format_number"]
 
 
 _TOKEN_RE = re.compile(
@@ -90,8 +88,9 @@ def _tokenize(text):
 
 
 class _Parser:
-    def __init__(self, tokens):
+    def __init__(self, tokens, names):
         self.toks = tokens
+        self.names = names
         self.i = 0
 
     def _peek(self):
@@ -178,12 +177,21 @@ class _Parser:
                         args.append(self.expression())
                 self._expect_op(")")
                 return _eval_call(name, args)
-            if name in CONSTANTS:
-                return CONSTANTS[name]
+            if name in self.names:
+                return self.names[name]
             raise FastMathError(f"unknown identifier {name!r}")
         if self._peek() is None:
             raise FastMathError("unexpected end of expression")
         raise FastMathError(f"unexpected token {self._peek()}")
+
+
+def _run(tokens, names):
+    try:
+        return _Parser(tokens, names).parse()
+    except ZeroDivisionError as e:
+        raise DomainError("division by zero") from e
+    except (ValueError, OverflowError, TypeError) as e:
+        raise DomainError(str(e)) from e
 
 
 def evaluate(text):
@@ -191,14 +199,21 @@ def evaluate(text):
     tokens = _tokenize(text)
     if not tokens:
         raise FastMathError("empty expression")
-    try:
-        return _Parser(tokens).parse()
-    except FastMathError:
-        raise
-    except ZeroDivisionError as e:
-        raise FastMathError("division by zero") from e
-    except (ValueError, OverflowError, TypeError) as e:
-        raise FastMathError(str(e)) from e
+    return _run(tokens, CONSTANTS)
+
+
+def function_of_x(text):
+    """Turn an expression in ``x`` into a numeric function.
+
+    Calling it raises ``DomainError`` where the expression is undefined, and any other
+    ``FastMathError`` if the expression is something this parser can't handle."""
+    tokens = _tokenize(text)
+    if not tokens:
+        raise FastMathError("empty expression")
+    if ("OP", "%") in tokens:
+        # Our % truncates (fmod) but sympy's floors, so they'd plot differently for x < 0.
+        raise FastMathError("% is left to sympy when plotting")
+    return lambda x: _run(tokens, {**CONSTANTS, "x": x})
 
 
 def format_number(val):

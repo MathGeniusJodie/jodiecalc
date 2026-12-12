@@ -15,16 +15,14 @@ import sys
 import urllib.error
 import urllib.request
 
+from .errors import LLMError
+
 __all__ = ["LLMError", "fallback"]
 
 _OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 _MODEL = "@preset/cheap"
 _REQUEST_TIMEOUT = 30
 _EXEC_TIMEOUT = 10
-
-
-class LLMError(Exception):
-    pass
 
 
 _MODE_INSTRUCTIONS = {
@@ -42,6 +40,13 @@ _MODE_INSTRUCTIONS = {
              "'oo', '-oo', or 'zoo' for complex/undefined infinity), using standard sympy syntax.",
     "convert": "Convert the given quantity to the requested unit. Print just the resulting "
                "numeric value followed by the unit name, e.g. '3.2 kilometer'.",
+    "factor": "Factor the expression (or integer, into primes). Print just the factored form.",
+    "expand": "Expand the expression. Print just the result, using standard sympy syntax.",
+    "series": "Compute the requested series expansion. Print just the series, using standard sympy syntax.",
+    "sum": "Compute the requested sum. Print just the result, using standard sympy syntax.",
+    "inverse": "Find the requested inverse. Print just the result, one branch per line if there is "
+               "more than one.",
+    "householder": "Derive the requested iteration formula(s). Print just the formulas, one per line.",
     "plot": "If the request is a single real-valued function of one variable, print ONLY "
             "that expression rewritten in standard sympy syntax, in terms of x (no equals "
             "sign, no code, nothing else). If it genuinely isn't expressible that way (e.g. "

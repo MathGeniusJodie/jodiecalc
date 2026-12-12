@@ -4,9 +4,9 @@ from __future__ import annotations
 import math
 import shutil
 
-import sympy
+from .errors import DomainError, PlotError
 
-__all__ = ["PlotError", "render_plot"]
+__all__ = ["PlotError", "render_functions", "render_plot"]
 
 _PALETTE = (
     (57, 135, 229),
@@ -55,10 +55,6 @@ _DOT_BITS = (
     (0x04, 0x20),
     (0x40, 0x80),
 )
-
-
-class PlotError(Exception):
-    pass
 
 
 class _Canvas:
@@ -110,14 +106,13 @@ def _fmt(v):
     return f"{v:.3g}"
 
 
-def _sample(expr, symbol, xmin, xmax, samples):
-    f = sympy.lambdify(symbol, expr, modules=["math"])
+def _sample(f, xmin, xmax, samples):
     xs, ys = [], []
     for i in range(samples):
         x = xmin + (xmax - xmin) * i / (samples - 1)
         try:
             y = f(x)
-        except (ValueError, ZeroDivisionError, OverflowError, TypeError, NameError):
+        except (ValueError, ZeroDivisionError, OverflowError, TypeError, NameError, DomainError):
             # lambdify raises NameError for sympy functions missing from the math module.
             xs.append(x)
             ys.append(None)
@@ -133,6 +128,16 @@ def _sample(expr, symbol, xmin, xmax, samples):
 
 def render_plot(functions, xmin, xmax, ymin=None, ymax=None, width=None, height=None):
     """functions: list of (label, sympy_expr, symbol). Returns a printable string."""
+    import sympy  # deferred: render_functions doesn't need it
+
+    callables = [
+        (label, sympy.lambdify(symbol, expr, modules=["math"])) for label, expr, symbol in functions
+    ]
+    return render_functions(callables, xmin, xmax, ymin, ymax, width, height)
+
+
+def render_functions(functions, xmin, xmax, ymin=None, ymax=None, width=None, height=None):
+    """functions: list of (label, f) with f a numeric callable. Returns a printable string."""
     if xmin >= xmax:
         raise PlotError("xmin must be less than xmax")
 
@@ -144,8 +149,8 @@ def render_plot(functions, xmin, xmax, ymin=None, ymax=None, width=None, height=
     samples = width_chars * 2
     series = []
     all_y = []
-    for label, expr, symbol in functions:
-        xs, ys = _sample(expr, symbol, xmin, xmax, samples)
+    for label, f in functions:
+        xs, ys = _sample(f, xmin, xmax, samples)
         series.append((label, ys))
         all_y.extend(y for y in ys if y is not None)
 
