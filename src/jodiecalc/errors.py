@@ -3,7 +3,7 @@ them in ``except`` clauses without loading sympy or urllib."""
 from __future__ import annotations
 
 __all__ = ["CalcError", "AlgebraError", "FastMathError", "DomainError", "InputError",
-           "LLMError", "PlotError", "UnitError"]
+           "LLMError", "LLMNotConfigured", "PlotError", "UnitError"]
 
 
 class CalcError(Exception):
@@ -28,6 +28,10 @@ class InputError(CalcError):
 
 class LLMError(CalcError):
     pass
+
+
+class LLMNotConfigured(LLMError):
+    """There is no API key, so the fallback was never an option."""
 
 
 class PlotError(CalcError):

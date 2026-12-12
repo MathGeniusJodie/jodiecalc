@@ -12,11 +12,15 @@ import atexit
 import math
 import os
 import re
+import string
 import sys
+from typing import NamedTuple
 
 from . import fastmath
 from ._lazy import lazy_import
-from .errors import AlgebraError, CalcError, FastMathError, InputError, PlotError, UnitError
+from .errors import (
+    AlgebraError, CalcError, FastMathError, InputError, LLMNotConfigured, PlotError, UnitError,
+)
 
 try:
     import readline
@@ -28,6 +32,7 @@ except ImportError:
 sympy = lazy_import("sympy")
 algebra = lazy_import("jodiecalc.algebra")
 llm = lazy_import("jodiecalc.llm")
+phrases = lazy_import("jodiecalc.phrases")  # light, but compiles a lot of patterns
 plotmod = lazy_import("jodiecalc.plot")
 unitsmod = lazy_import("jodiecalc.units")
 
@@ -51,6 +56,9 @@ _KNOWN_COMMANDS = {
     "eval", "diff", "derivative", "integrate", "integral",
     "solve", "limit", "convert", "plot", "graph", "repl",
 }
+
+# The rest go through run_query, which interprets the text itself.
+_EXPR_COMMANDS = {"eval", "diff", "integrate", "solve", "limit"}
 
 _HISTORY_FILE = os.path.expanduser("~/.jodiecalc_history")
 
@@ -93,8 +101,8 @@ def build_parser():
     sp.add_argument("--dir", dest="direction", choices=["+", "-", "+-"], default=None)
 
     sp = sub.add_parser("convert", help="convert a quantity between units")
-    sp.add_argument("value", help="quantity with its unit, e.g. '5 km' or '60 mph'")
-    sp.add_argument("target", help="target unit, e.g. miles, m/s, celsius")
+    sp.add_argument("quantity", nargs="+",
+                    help="quantity and target unit, e.g. '5 km' miles, or 180 cm to feet and inches")
 
     sp = sub.add_parser("plot", aliases=["graph"], help="plot one or more functions with braille dots")
     sp.add_argument("expr", nargs="+", help="one function per argument, then an optional range, e.g. plot 'sin(x)' 'cos(x)' from 0 to 2pi")
@@ -116,9 +124,12 @@ def print_result(value):
     if isinstance(value, (int, float, complex)):
         print(fastmath.format_number(value))
         return
+    if isinstance(value, sympy.Float):
+        print(value)  # pretty() would wrap long ones
+        return
     if isinstance(value, sympy.Basic):
         print(sympy.pretty(value))
-        if value.is_number:
+        if value.is_number and not value.is_Integer:
             try:
                 approx = complex(value.evalf())
             except (TypeError, ValueError):
@@ -149,6 +160,14 @@ def _fallback_query(text, var=None, order=None):
     return f"{text} {' '.join(extra)}" if extra else text
 
 
+def _ask_llm(mode, query, error):
+    """The LLM's answer, or ``error`` -- which says what was wrong -- if it isn't set up."""
+    try:
+        return llm.fallback(mode, query)
+    except LLMNotConfigured:
+        raise type(error)(f"{error}\n(set OPENROUTER_API_KEY to have an LLM try queries like this)") from None
+
+
 def _try_or_fallback(mode, text, compute, render=print_result, fallback_query=None, to_ans=lambda r: r):
     """Run compute(), rendering and returning its result -- or, if the algebra layer
     can't handle it, fall through to the LLM and return that (already-printed) text.
@@ -156,12 +175,16 @@ def _try_or_fallback(mode, text, compute, render=print_result, fallback_query=No
     ``to_ans`` picks that out of a computed result that isn't itself a plain value."""
     try:
         result = compute()
-    except _FALLBACK_TRIGGERS:
-        text_result = llm.fallback(mode, fallback_query or text)
+    except _FALLBACK_TRIGGERS as e:
+        text_result = _ask_llm(mode, fallback_query or text, e)
         print(text_result)
         return text_result
     render(result)
     return to_ans(result)
+
+
+class _Quantity(NamedTuple):
+    forms: list  # [(value, unit), ...], the same quantity in each
 
 
 def run_eval(text, context=None, funcs=None):
@@ -172,7 +195,59 @@ def run_eval(text, context=None, funcs=None):
             return value
         except FastMathError:
             pass
-    return _try_or_fallback("eval", text, lambda: algebra.do_eval(text, context=context, funcs=funcs))
+    is_quantity = phrases.looks_like_quantity(text)
+
+    def compute():
+        if is_quantity:
+            try:
+                return _Quantity(unitsmod.evaluate(text))
+            except UnitError:
+                pass
+        try:
+            return algebra.do_eval(phrases.degrees_to_radians(text), context=context, funcs=funcs)
+        except AlgebraError as e:
+            # Words that aren't maths may be units: "5 furlongs", "speed of light".
+            try:
+                return _Quantity(unitsmod.evaluate(text))
+            except UnitError as unit_error:
+                raise (unit_error if is_quantity else e) from None
+
+    def render(result):
+        if isinstance(result, _Quantity):
+            for prefix, (value, label) in zip(("", "= "), result.forms):
+                print(f"{prefix}{fastmath.format_number(value)} {label}".rstrip())
+        else:
+            print_result(result)
+
+    return _try_or_fallback(
+        "eval", text, compute, render=render,
+        to_ans=lambda result: result.forms[0][0] if isinstance(result, _Quantity) else result,
+    )
+
+
+_BASE_RE = re.compile(
+    r"^(?:convert\s+)?(.+?)\s+(?:in|to|into|as)\s+(?:(hex(?:adecimal)?|bin(?:ary)?|oct(?:al)?|dec(?:imal)?)|base\s+(\d+))$",
+    re.I,
+)
+_BASE_FORMATS = {"h": "#x", "b": "#b", "o": "#o", "d": "d"}
+
+
+def run_base(text, name=None, base=None, context=None, funcs=None):
+    """Write an integer in hex, binary, octal or any base up to 36."""
+    digits = string.digits + string.ascii_lowercase
+    if base is not None and not 2 <= base <= len(digits):
+        raise InputError(f"base must be between 2 and {len(digits)}")
+    value = algebra.prepare_expr(text, context=context, funcs=funcs)
+    if name and name[0].lower() == "d" and value.is_number and not value.is_Integer:
+        return run_eval(f"N({text})", context=context, funcs=funcs)
+    if not value.is_Integer:
+        raise InputError(f"only whole numbers can be written in another base, got {text!r}")
+    if name:
+        print(format(int(value), _BASE_FORMATS[name[0].lower()]))
+    else:
+        _, *places = sympy.ntheory.digits(abs(int(value)), base)
+        print(f"{'-' if value < 0 else ''}{''.join(digits[d] for d in places)} (base {base})")
+    return value
 
 
 def run_diff(text, var=None, order=1, context=None, funcs=None):
@@ -182,12 +257,17 @@ def run_diff(text, var=None, order=1, context=None, funcs=None):
     )
 
 
+_DIFFERENTIAL_RE = re.compile(r"(?:(?<=[\s\d)])|(?<=\*))d([a-zA-Z])\s*$")
+
+
 def run_integrate(text, var=None, context=None, funcs=None, lower=None, upper=None):
     if lower is None and upper is None:
         text, range_var, bounds = _split_range(text)
         text, clause_var = _split_var_clause(text)
         var = var or clause_var or range_var
         lower, upper = bounds or (None, None)
+    if m := _DIFFERENTIAL_RE.search(text):  # the dx of "x^2 dx"
+        text, var = text[: m.start()].rstrip(" *") or "1", var or m.group(1)
     fallback_query = _fallback_query(text, var)
     if lower is not None:
         fallback_query = f"{fallback_query} from {lower} to {upper}"
@@ -334,12 +414,18 @@ def run_solve(text, var=None, context=None, funcs=None):
     )
 
 
+_LIMIT_PREFIX_RE = re.compile(
+    r"^(?:as\s+)?([a-zA-Z]\w*)\s*(?:->|→|=>|goes\s+to|approaches)\s*([^\s,]+)\s*,?\s*(?:of\s+)?(.+)$", re.I
+)
 _LIMIT_AS_RE = re.compile(r"\bas\s+([a-zA-Z]\w*)\s*(?:->|→|=>|goes\s+to|approaches)\s*(\S+)\s*$", re.I)
 
 
 def _split_limit_clause(s):
-    m = _LIMIT_AS_RE.search(s)
-    return (s[: m.start()].strip(), m.group(1), m.group(2)) if m else (s.strip(), None, None)
+    if m := _LIMIT_AS_RE.search(s):
+        return s[: m.start()].strip(" ,"), m.group(1), m.group(2)
+    if m := _LIMIT_PREFIX_RE.match(s.strip()):
+        return m.group(3), m.group(1), m.group(2)
+    return s.strip(), None, None
 
 
 def run_limit(text, var=None, point=None, direction=None, context=None, funcs=None):
@@ -355,27 +441,34 @@ def run_limit(text, var=None, point=None, direction=None, context=None, funcs=No
 
 
 _CONVERT_PREFIX_RE = re.compile(r"^convert\b[:\s]*(.*)$", re.I)
-_CONVERT_TARGET_RE = re.compile(r"^(.*?)\s+(?:to|in)\s+(.+)$", re.I)
-_LEADING_NUMBER_RE = re.compile(r"^\s*[+-]?(?:\d+\.?\d*|\.\d+)")
+# "to" is tried before "in", which may be inches: 5 ft 3 in to cm.
+_CONVERT_TARGET_RES = tuple(
+    re.compile(rf"^(.+)\s*{separator}\s*(?!per\b)(?=[^\W\d]|°)(.+)$", re.I)
+    for separator in (r"(?:\s(?:in)?to\s|->|→|=>)", r"\s(?:in|as)\s")
+)
 
 
 def _split_convert_text(s):
-    m = _CONVERT_TARGET_RE.match(s)
-    if not m:
-        return None
-    value, target = m.group(1).strip(), m.group(2).strip()
-    return (value, target) if re.search(r"[a-zA-Z]", target) else None
+    for pattern in _CONVERT_TARGET_RES:
+        if m := pattern.match(s):
+            return m.group(1).strip(), m.group(2).strip()
+    return None
 
 
 def run_convert(value_text, target_text):
-    def _render(pair):
-        value, label = pair
-        print(f"{fastmath.format_number(value)} {label}")
+    def _compute():
+        targets = unitsmod.split_mixed_target(target_text)
+        if len(targets) > 1:
+            return unitsmod.convert_mixed(value_text, targets)
+        return [unitsmod.convert(value_text, target_text)]
+
+    def _render(parts):
+        print(" ".join(f"{fastmath.format_number(value)} {label}" for value, label in parts))
 
     return _try_or_fallback(
-        "convert", f"{value_text} to {target_text}",
-        lambda: unitsmod.convert(value_text, target_text),
-        render=_render, to_ans=lambda pair: pair[0],
+        "convert", f"{value_text} to {target_text}", _compute, render=_render,
+        # An answer in several units isn't one number.
+        to_ans=lambda parts: parts[0][0] if len(parts) == 1 else None,
     )
 
 
@@ -390,8 +483,8 @@ class _RenderedPlot(Exception):
 def _prep_plot_expr(text, allow_full_render, context=None, funcs=None):
     try:
         expr = algebra.prepare_expr(text, context=context, funcs=funcs)
-    except AlgebraError:
-        rewritten = llm.fallback("plot", text)
+    except AlgebraError as e:
+        rewritten = _ask_llm("plot", text, e)
         try:
             expr = algebra.prepare_expr(rewritten, context=context, funcs=funcs)
         except AlgebraError:
@@ -462,11 +555,16 @@ def _split_top_level(s):
 _PLOT_RE = re.compile(r"^(?:plot|graph)\b[:\s]*(.*)$", re.I)
 _DDX_WRAPPED_RE = re.compile(r"^d\s*/\s*d([a-zA-Z])\s*\((.*)\)\s*$", re.I)
 _DDX_BARE_RE = re.compile(r"^d\s*/\s*d([a-zA-Z])\s+(.*)$", re.I)
+_D2DX2_RE = re.compile(r"^d\s*\^?\s*(\d+)\s*/\s*d([a-zA-Z])\s*\^?\s*\1\s+(.*)$|^d\s*\^\s*(\d+)\s*/\s*d([a-zA-Z])\s*\^\s*\4\s*\((.*)\)$", re.I)
+_NTH_DERIVATIVE_RE = re.compile(
+    r"^(first|second|third|fourth|fifth|\d+(?:st|nd|rd|th))\s+derivative(?:\s+of)?\s+(.*)$", re.I
+)
+_ORDINALS = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5}
 _DIFF_RE = re.compile(r"^(?:derivative(?:\s+of)?|differentiate|diff)\b[:\s]*(.*)$", re.I)
-_INTEGRATE_RE = re.compile(r"^(?:integrate|integral(?:\s+of)?)\b[:\s]*(.*)$", re.I)
+_INTEGRATE_RE = re.compile(r"^(?:integrate|(?:anti-?derivative|(?:in)?definite\s+integral|integral)(?:\s+of)?)\b[:\s]*(.*)$", re.I)
 _SIMPLIFY_RE = re.compile(r"^simplify\b[:\s]*(.*)$", re.I)
 _SOLVE_RE = re.compile(r"^solve\b[:\s]*(.*)$", re.I)
-_LIMIT_RE = re.compile(r"^limit(?:\s+of)?\b[:\s]*(.*)$", re.I)
+_LIMIT_RE = re.compile(r"^lim(?:it)?(?:\s+of)?\b[:\s]*(.*)$", re.I)
 _FACTOR_RE = re.compile(r"^factor(?:i[sz]e)?\b[:\s]*(.*)$", re.I)
 _EXPAND_RE = re.compile(r"^expand\b[:\s]*(.*)$", re.I)
 _SERIES_RE = re.compile(r"^(?:taylor\s+series|taylor|series)(?:\s+(?:of|for))?\b[:\s]*(.*)$", re.I)
@@ -527,8 +625,22 @@ def _run_plot_text(text, args, context=None, funcs=None):
     )
 
 
+_PLAIN_ARITHMETIC_RE = re.compile(r"[\d\s.+\-*/^()]+")
+
+
+def _interpret(text):
+    """Translate English phrasing into notation, saying so when that took any guessing."""
+    if _PLAIN_ARITHMETIC_RE.fullmatch(text) and text.count("(") == text.count(")"):
+        return text.strip()
+    cleaned = phrases.clean(text)
+    rewritten = phrases.rewrite(cleaned)
+    if rewritten != cleaned:
+        print(f"interpreting as: {rewritten}", file=sys.stderr)
+    return rewritten
+
+
 def run_query(text, args, context=None, funcs=None):
-    text = text.strip()
+    text = _interpret(text)
 
     if m := _PLOT_RE.match(text):
         return _run_plot_text(m.group(1), args, context=context, funcs=funcs)
@@ -539,6 +651,15 @@ def run_query(text, args, context=None, funcs=None):
 
     if m := (_DDX_WRAPPED_RE.match(text) or _DDX_BARE_RE.match(text)):
         return run_diff(m.group(2), m.group(1), context=context, funcs=funcs)
+
+    if m := _D2DX2_RE.match(text):
+        order, var, expr = (g for g in m.groups() if g is not None)
+        return run_diff(expr, var, int(order), context=context, funcs=funcs)
+
+    if m := _NTH_DERIVATIVE_RE.match(text):
+        expr, var = _split_var_clause(m.group(2))
+        nth = m.group(1).lower()
+        return run_diff(expr, var, _ORDINALS.get(nth) or int(nth[:-2]), context=context, funcs=funcs)
 
     if m := _DIFF_RE.match(text):
         expr, var = _split_var_clause(m.group(1))
@@ -580,12 +701,18 @@ def run_query(text, args, context=None, funcs=None):
         expr, var = _split_var_clause(m.group(1), multi=True)
         return run_solve(expr, var, context=context, funcs=funcs)
 
+    if m := _BASE_RE.match(text):
+        base = m.group(3) and int(m.group(3))
+        return run_base(m.group(1), m.group(2), base, context=context, funcs=funcs)
+
     if m := _CONVERT_PREFIX_RE.match(text):
         if split := _split_convert_text(m.group(1)):
             return run_convert(*split)
-        raise AlgebraError(f"expected '<value> <unit> to <unit>', got {m.group(1)!r}")
+        raise InputError(f"expected '<value> <unit> to <unit>', got {m.group(1)!r}")
 
-    if _LEADING_NUMBER_RE.match(text) and (split := _split_convert_text(text)):
+    # Without a number up front ("speed of light in mph") it isn't certain to be a conversion,
+    # but nothing else would understand the "to" or "in" either.
+    if "=" not in text.replace("=>", "") and (split := _split_convert_text(text)):
         return run_convert(*split)
 
     if "=" in text and "==" not in text and re.search(r"[a-zA-Z]", text):
@@ -659,14 +786,16 @@ def run_repl(parser):
                 if mdef := _FUNC_DEF_RE.match(stmt):
                     name, params_str, body_str = mdef.groups()
                     params = [p.strip() for p in params_str.split(",")]
-                    body = algebra.do_define(body_str, params, context=state, funcs=funcs)
+                    body = algebra.do_define(_interpret(body_str), params, context=state, funcs=funcs)
                     funcs[name] = (params, body)
                     head = sympy.Function(name)(*(sympy.Symbol(p) for p in params))
                     print(sympy.pretty(sympy.Eq(head, body, evaluate=False)))
                     continue
                 if massign := _ASSIGN_RE.match(stmt):
                     name, rhs = massign.groups()
-                    result = algebra.do_eval(rhs, context=state, funcs=funcs)
+                    if phrases.looks_like_quantity(rhs):
+                        raise InputError(f"variables can't hold units; {rhs!r} has one")
+                    result = algebra.do_eval(_interpret(rhs), context=state, funcs=funcs)
                     print_result(result)
                     state[name] = result
                 else:
@@ -686,7 +815,9 @@ def main(argv=None):
         return run_repl(parser)
 
     if argv[0] not in _KNOWN_COMMANDS and argv[0] not in ("-h", "--help"):
-        argv = ["query", *argv]
+        # Without the "--", argparse would take a leading minus, as in -x^2, for a flag.
+        negative = re.match(r"-(?!-|h$|w(?:\d|$))", argv[0])
+        argv = ["query", "--", *argv] if negative else ["query", *argv]
 
     args = parser.parse_args(argv)
     command = _ALIASES.get(args.command, args.command)
@@ -700,13 +831,13 @@ def main(argv=None):
                 return run_repl(parser)
             run_query(text, args)
         else:
-            expr = " ".join(args.expr) if hasattr(args, "expr") else ""
+            expr = _interpret(" ".join(args.expr)) if command in _EXPR_COMMANDS else ""
         if command == "eval":
             run_eval(expr)
         elif command == "diff":
             run_diff(expr, args.var, args.order)
         elif command in _TEXT_COMMANDS:
-            run_query(f"{command} {expr}", args)
+            run_query(f"{command} {' '.join(args.expr)}", args)
         elif command == "integrate":
             run_integrate(expr, args.var, lower=args.lower, upper=args.upper)
         elif command == "solve":
@@ -714,7 +845,10 @@ def main(argv=None):
         elif command == "limit":
             run_limit(expr, args.var, args.point, args.direction)
         elif command == "convert":
-            run_convert(args.value, args.target)
+            if len(args.quantity) == 2:
+                run_convert(*map(phrases.clean, args.quantity))
+            else:
+                run_query(" ".join(["convert", *args.quantity]), args)
         elif command == "plot":
             # Arguments are separate functions, except that an unquoted range spans several.
             split = args.expr.index("from") if "from" in args.expr else len(args.expr)

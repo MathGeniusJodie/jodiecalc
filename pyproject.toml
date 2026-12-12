@@ -6,6 +6,7 @@ requires-python = ">=3.10"
 dependencies = [
     "sympy>=1.12",
     "mpmath",  # already required by sympy; we also use it directly
+    "pint>=0.24",
 ]
 
 [project.scripts]

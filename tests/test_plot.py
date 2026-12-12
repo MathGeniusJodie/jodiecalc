@@ -43,7 +43,7 @@ def test_fast_path_plots_the_same_as_sympy(text):
     assert fast == slow
 
 
-@pytest.mark.parametrize("text", ["x(x+1)", "sin x", "t^2", "x*y", "i*x", "x % 3", "1/x + foo", "x +", ""])
+@pytest.mark.parametrize("text", ["x(x+1)", "sin x", "t^2", "x*y", "i*x", "1/x + foo", "x +", ""])
 def test_fast_path_declines_what_it_cannot_handle(text):
     with pytest.raises(FastMathError):
         plot.render_functions([(text, fastmath.function_of_x(text))], -10, 10)

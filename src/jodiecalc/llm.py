@@ -15,7 +15,7 @@ import sys
 import urllib.error
 import urllib.request
 
-from .errors import LLMError
+from .errors import LLMError, LLMNotConfigured
 
 __all__ = ["LLMError", "fallback"]
 
@@ -89,7 +89,7 @@ def _extract_code(content):
 def _request_code(mode, query):
     api_key = os.environ.get("OPENROUTER_API_KEY")
     if not api_key:
-        raise LLMError(
+        raise LLMNotConfigured(
             "OPENROUTER_API_KEY is not set; export it to enable the LLM fallback "
             "(see https://openrouter.ai/keys)."
         )

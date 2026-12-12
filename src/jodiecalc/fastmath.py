@@ -6,16 +6,20 @@ Anything involving a free variable (or a construct this parser doesn't know) rai
 from __future__ import annotations
 
 import math
+import operator
 import re
 
+from ._lazy import lazy_import
 from .errors import DomainError, FastMathError
 
-__all__ = ["FastMathError", "evaluate", "function_of_x", "format_number"]
+__all__ = ["FastMathError", "evaluate", "function_of_x", "format_number", "FUNCTION_NAMES"]
+
+statistics = lazy_import("statistics")
 
 
 _TOKEN_RE = re.compile(
     r"""
-      (?P<NUM>\d+\.\d+(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?|\d+(?:[eE][+-]?\d+)?)
+      (?P<NUM>0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+|\d+\.\d+(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?|\d+(?:[eE][+-]?\d+)?)
     | (?P<IDENT>[A-Za-z_][A-Za-z0-9_]*)
     | (?P<POW>\*\*|\^)
     | (?P<OP>[+\-*/%(),!])
@@ -41,6 +45,7 @@ def _fact(val):
 _FUNCS1 = {
     "sin": math.sin, "cos": math.cos, "tan": math.tan,
     "asin": math.asin, "acos": math.acos, "atan": math.atan,
+    "arcsin": math.asin, "arccos": math.acos, "arctan": math.atan,
     "sinh": math.sinh, "cosh": math.cosh, "tanh": math.tanh,
     "asinh": math.asinh, "acosh": math.acosh, "atanh": math.atanh,
     "sqrt": math.sqrt, "exp": math.exp,
@@ -51,8 +56,13 @@ _FUNCS1 = {
     "sign": lambda x: float((x > 0) - (x < 0)),
     "cbrt": lambda x: math.copysign(abs(x) ** (1 / 3), x),
 }
-_FUNCS2 = {"atan2": math.atan2, "hypot": math.hypot}
-_VARIADIC = {"min": min, "max": max, "gcd": math.gcd, "lcm": math.lcm}
+_FUNCS2 = {"atan2": math.atan2, "hypot": math.hypot, "binomial": math.comb, "mod": operator.mod}
+_VARIADIC = {
+    "min": min, "max": max, "gcd": math.gcd, "lcm": math.lcm,
+    "mean": lambda *xs: statistics.mean(xs), "median": lambda *xs: statistics.median(xs),
+    "stdev": lambda *xs: statistics.stdev(xs), "variance": lambda *xs: statistics.variance(xs),
+}
+FUNCTION_NAMES = frozenset({"log", *_FUNCS1, *_FUNCS2, *_VARIADIC})
 
 
 def _eval_call(name, args):
@@ -139,7 +149,7 @@ class _Parser:
                 elif op == "/":
                     val = val / rhs
                 else:
-                    val = math.fmod(val, rhs)
+                    val = val % rhs  # floored like sympy's Mod, and exact for big integers
             elif self._at_atom_start():
                 val = val * self.unary()
             else:
@@ -163,6 +173,8 @@ class _Parser:
 
     def atom(self):
         if num := self._match("NUM"):
+            if num[:2].lower() in ("0x", "0b", "0o"):
+                return int(num, 0)
             return float(num) if any(c in num for c in ".eE") else int(num)
         if self._match("OP", "("):
             val = self.expression()
@@ -208,9 +220,6 @@ def function_of_x(text):
     Calling it raises ``DomainError`` where the expression is undefined, and any other
     ``FastMathError`` if the expression is something this parser can't handle."""
     tokens = _tokenize(text)
-    if ("OP", "%") in tokens:
-        # Our % truncates (fmod) but sympy's floors, so they'd plot differently for x < 0.
-        raise FastMathError("% is left to sympy when plotting")
     return lambda x: _run(tokens, {**CONSTANTS, "x": x})
 
 

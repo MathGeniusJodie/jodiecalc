@@ -5,7 +5,7 @@ import pytest
 
 # Lazy modules are in sys.modules before they execute, so look for submodules that only
 # appear once the real import has run.
-_HEAVY = {"sympy.core", "sympy.physics.units", "urllib.request"}
+_HEAVY = {"sympy.core", "pint.facets", "urllib.request"}
 
 
 def _loaded_after(query):
@@ -20,7 +20,7 @@ def _loaded_after(query):
 @pytest.mark.parametrize(
     "query, expected",
     [("2+2", set()), ("plot x^2", set()), ("plot 1/x, sin(x)", set()),
-     ("plot sin x", {"sympy.core"}), ("5 km to miles", {"sympy.core", "sympy.physics.units"})],
+     ("plot sin x", {"sympy.core"}), ("5 km to miles", {"pint.facets"})],
 )
 def test_only_needed_heavy_modules_load(query, expected):
     assert _loaded_after(query) == expected

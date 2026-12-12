@@ -1,6 +1,11 @@
 """Sympy-backed algebra: parsing, simplify, diff, integrate, solve."""
 from __future__ import annotations
 
+import difflib
+import keyword
+import re
+import statistics
+import unicodedata
 from contextlib import contextmanager
 from typing import NamedTuple
 
@@ -14,6 +19,7 @@ from sympy.parsing.sympy_parser import (
     standard_transformations,
 )
 
+from .fastmath import FUNCTION_NAMES
 from .errors import AlgebraError, CalcError, InputError
 
 __all__ = [
@@ -24,10 +30,95 @@ __all__ = [
     "HouseholderMethod", "Iteration",
 ]
 
-_TRANSFORMATIONS = standard_transformations + (implicit_multiplication_application, convert_xor)
+# convert_xor goes first so that sin^2(x) is recognised as a power of a function.
+_TRANSFORMATIONS = standard_transformations + (convert_xor, implicit_multiplication_application)
 
-# Prevents implicit multiplication from splitting "ans" into a*n*s.
-_LOCAL_DICT = {"ln": sympy.log, "e": sympy.E, "i": sympy.I, "ans": sympy.Symbol("ans")}
+
+def _variance(*xs):
+    mean = sympy.Add(*xs) / len(xs)
+    return sympy.Add(*((x - mean) ** 2 for x in xs)) / (len(xs) - 1)
+
+
+_LOCAL_DICT = {
+    "ans": sympy.Symbol("ans"),  # or it would be split into a*n*s
+    "ln": sympy.log, "e": sympy.E, "i": sympy.I, "inf": sympy.oo, "infinity": sympy.oo,
+    "arcsin": sympy.asin, "arccos": sympy.acos, "arctan": sympy.atan,
+    "ceil": sympy.ceiling, "mod": sympy.Mod,
+    "log2": lambda x: sympy.log(x, 2), "log10": lambda x: sympy.log(x, 10),
+    "degrees": sympy.deg, "radians": sympy.rad, "hypot": lambda a, b: sympy.sqrt(a**2 + b**2),
+    # sympy's own take only two values.
+    "gcd": lambda *xs: sympy.gcd(xs), "lcm": lambda *xs: sympy.lcm(xs),
+    # Not the statistics module: these stay exact, and work with symbols.
+    "mean": lambda *xs: sympy.Add(*xs) / len(xs), "median": lambda *xs: statistics.median(xs),
+    "variance": _variance, "stdev": lambda *xs: sympy.sqrt(_variance(*xs)),
+}
+
+
+def _build_global_dict():
+    """Everything sympy exports, without the Python builtins (open, hex, ...) parse_expr adds."""
+    names = {}
+    exec("from sympy import *", names)  # what parse_expr itself does
+    del names["__builtins__"], names["Q"]  # Q is sympy's assumptions object, not maths
+    return {**names, "max": sympy.Max, "min": sympy.Min, "abs": sympy.Abs, "round": round}
+
+
+_GLOBAL_DICT = _build_global_dict()
+
+# Numbers come first so that the "e5" of 1e5 and the "xff" of 0xff aren't taken for names.
+_NAME_RE = re.compile(
+    r"0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?"
+    r"|(?P<name>[^\W\d]\w*)(?P<call>\s*\()?"
+)
+# Short enough to pass for a product of variables, but never meant as one.
+_ENGLISH = frozenset("of to the and for mod per how who why day hex bin oct".split())
+_FUNCTION_LETTERS = frozenset("fghFGH")  # f(x) is a function, where x(x+1) is a product
+
+
+def _is_greek(name):
+    try:
+        return bool(unicodedata.lookup(f"GREEK SMALL LETTER {name}"))
+    except KeyError:
+        return False
+
+
+def _unknown_word(name, called):
+    message = f"don't understand {name!r}"
+    if close := difflib.get_close_matches(name.lower(), FUNCTION_NAMES, n=1, cutoff=0.7):
+        message += f"; did you mean {close[0]!r}?"
+    elif not called and name.isalpha() and name.lower() not in _ENGLISH and len(name) <= 4:
+        message += f" (if it is a product, write {'*'.join(name)})"
+    return AlgebraError(message)
+
+
+def _resolve_names(text, known):
+    """Decide what every name in ``text`` means, returning (text, names for parse_expr).
+
+    Left alone, sympy multiplies the letters of any name it doesn't know, so a misread word
+    becomes a plausible-looking answer. Only names that could really be a product, such as
+    ``xy``, are left for it to split."""
+    text = re.sub(r"\blambda\b", "lamda", text)  # a Python keyword
+    text = re.sub(
+        r"(?<![^\W\d])([^\W\d_])(\s*\()",
+        lambda m: m.group() if m.group(1) in known or m.group(1) in _FUNCTION_LETTERS
+        or callable(_GLOBAL_DICT.get(m.group(1))) else f"{m.group(1)}*{m.group(2)}",
+        text,
+    )
+    symbols = {}
+    for m in _NAME_RE.finditer(text):
+        name, called = m.group("name"), bool(m.group("call"))
+        if name is None or name in known or name in ("True", "False", "None"):
+            continue
+        if name in _GLOBAL_DICT and (called or not callable(_GLOBAL_DICT[name])):
+            continue
+        if len(name) == 1 or _is_greek(name) or (re.fullmatch(r"[^\W\d]+_?\w*", name) and not name.isalpha()):
+            if called and name not in _FUNCTION_LETTERS:
+                raise _unknown_word(name, called)
+            symbols[name] = sympy.Function(name) if called else sympy.Symbol(name)
+        elif name in _GLOBAL_DICT:
+            continue  # a function applied without brackets, as in "sin x"
+        elif called or len(name) > 3 or name.lower() in _ENGLISH or keyword.iskeyword(name):
+            raise _unknown_word(name, called)
+    return text, symbols
 
 
 @contextmanager
@@ -41,22 +132,28 @@ def _sympy_errors():
         raise AlgebraError(str(e)) from e
 
 
-def to_sympy(text, funcs=None, var=None):
-    """``var`` is read as a plain symbol even if it normally means a constant, as in
-    the ``i`` of ``sum i^2 from i=1 to 10``."""
+def to_sympy(text, funcs=None, names=()):
+    """``names`` are read as plain symbols whatever they normally mean or however long they
+    are: session variables, or the ``i`` of ``sum i^2 from i=1 to 10``."""
     text = text.strip()
     if not text:
         raise AlgebraError("empty expression")
-    local_dict = _LOCAL_DICT
-    if funcs:
+    known = {
+        **_LOCAL_DICT,
+        **{name: sympy.Symbol(name) for name in names},
         # Prevents implicit multiplication from parsing unknown function calls as multiplication (e.g. f(3) as f*3).
-        local_dict = {**_LOCAL_DICT, **{name: sympy.Function(name) for name in funcs}}
-    if var:
-        local_dict = {**local_dict, var: sympy.Symbol(var)}
+        **{name: sympy.Function(name) for name in funcs or ()},
+    }
+    text, symbols = _resolve_names(text, known)
     try:
-        return parse_expr(text, transformations=_TRANSFORMATIONS, local_dict=local_dict, evaluate=True)
+        # A copy of the globals, because evaluating adds the Python builtins to them.
+        result = parse_expr(text, transformations=_TRANSFORMATIONS, local_dict={**known, **symbols},
+                            global_dict=dict(_GLOBAL_DICT), evaluate=True)
     except Exception as e:
         raise AlgebraError(f"could not parse {text!r}: {e}") from e
+    if isinstance(result, type) or (callable(result) and not isinstance(result, sympy.Basic)):
+        raise AlgebraError(f"{text!r} is a function; give it an argument, e.g. {text}(x)")
+    return sympy.Tuple(*result) if isinstance(result, (tuple, list)) else result
 
 
 def resolve_var(expr, var_hint=None):
@@ -114,11 +211,14 @@ def substitute_functions(expr, funcs):
 
 def prepare_expr(text, context=None, funcs=None, protect=None):
     """Parse text to sympy, expand user functions, and fold in context (if given)."""
-    return substitute_context(_prepare(text, funcs), context, protect=protect)
+    protected = [protect] if isinstance(protect, str) else protect or ()
+    return substitute_context(_prepare(text, funcs, context, *protected), context, protect=protect)
 
 
-def _prepare(text, funcs, var=None):
-    return substitute_functions(to_sympy(text, funcs, var=var), funcs)
+def _prepare(text, funcs, context=None, *names):
+    """Parse text and expand user functions. ``names`` are extra symbols; None is ignored."""
+    names = [*(context or ()), *(n for n in names if n)]
+    return substitute_functions(to_sympy(text, funcs, names), funcs)
 
 
 def do_define(body_text, params, context=None, funcs=None):
@@ -156,7 +256,7 @@ do_eval = do_simplify
 
 
 def do_diff(text, var=None, order=1, context=None, funcs=None):
-    sym, expr = resolve_working_var(_prepare(text, funcs, var), var, context)
+    sym, expr = resolve_working_var(_prepare(text, funcs, context, var), var, context)
     with _sympy_errors():
         return sympy.diff(expr, sym, order)
 
@@ -187,7 +287,7 @@ def _evaluate_numerically(expr):
 def do_integrate(text, var=None, context=None, funcs=None, lower=None, upper=None):
     if (lower is None) != (upper is None):
         raise AlgebraError("a definite integral needs both a lower and an upper bound")
-    sym, expr = resolve_working_var(_prepare(text, funcs, var), var, context)
+    sym, expr = resolve_working_var(_prepare(text, funcs, context, var), var, context)
     with _sympy_errors():
         bounds = sym if lower is None else (
             sym, _parse_bound_value(lower, context, funcs), _parse_bound_value(upper, context, funcs)
@@ -210,13 +310,13 @@ _RELATIONAL_OPS = (
 )
 
 
-def _parse_equation(text, funcs=None, var=None):
+def _parse_equation(text, funcs=None, context=None, *names):
     text = text.strip()
     for op, rel in _RELATIONAL_OPS:
         if op in text:
             lhs, rhs = text.split(op, 1)
-            return rel(_prepare(lhs, funcs, var), _prepare(rhs, funcs, var))
-    return sympy.Eq(_prepare(text, funcs, var), sympy.S.Zero)
+            return rel(_prepare(lhs, funcs, context, *names), _prepare(rhs, funcs, context, *names))
+    return sympy.Eq(_prepare(text, funcs, context, *names), sympy.S.Zero)
 
 
 def _try_numeric_solve(eq, sym):
@@ -239,7 +339,7 @@ def _try_numeric_solve(eq, sym):
 
 
 def do_solve(text, var=None, context=None, funcs=None):
-    eq = _parse_equation(text, funcs, var)
+    eq = _parse_equation(text, funcs, context, var)
     sym, eq = resolve_working_var(eq, var, context)
     try:
         solutions = sympy.solve(eq, sym)
@@ -259,7 +359,7 @@ def do_solve_system(texts, var_names=None, context=None, funcs=None):
     context is folded into every equation first, and whatever free symbols
     remain across the system are the ones solved for.
     """
-    eqs = [_parse_equation(t, funcs) for t in texts]
+    eqs = [_parse_equation(t, funcs, context, *(var_names or ())) for t in texts]
     if var_names:
         syms = [sympy.Symbol(v) for v in var_names]
         eqs = [substitute_context(eq, context, protect=set(var_names)) for eq in eqs]
@@ -286,7 +386,7 @@ def _parse_limit_point(text, context, funcs):
 def do_limit(text, var=None, point=None, direction=None, context=None, funcs=None):
     if not point:
         raise AlgebraError("a limit point is required, e.g. 'as x -> 0' or --point 0")
-    sym, expr = resolve_working_var(_prepare(text, funcs, var), var, context)
+    sym, expr = resolve_working_var(_prepare(text, funcs, context, var), var, context)
     pt, point_dir = _parse_limit_point(str(point), context, funcs)
     with _sympy_errors():
         return sympy.limit(expr, sym, pt, dir=direction or point_dir or "+-")
@@ -311,13 +411,13 @@ def do_expand(text, context=None, funcs=None):
 
 def do_series(text, point="0", order=5, context=None, funcs=None):
     """Taylor/Laurent series with terms up to and including degree ``order``."""
-    sym, expr = resolve_working_var(_prepare(text, funcs), None, context)
+    sym, expr = resolve_working_var(_prepare(text, funcs, context), None, context)
     with _sympy_errors():
         return sympy.series(expr, sym, _parse_bound_value(point, context, funcs), order + 1)
 
 
 def do_sum(text, lower, upper, var=None, context=None, funcs=None):
-    expr = _prepare(text, funcs, var)
+    expr = _prepare(text, funcs, context, var)
     if not var and not expr.free_symbols:
         raise AlgebraError("no summation variable; specify one, e.g. 'from k=1 to 10'")
     sym, expr = resolve_working_var(expr, var, context)
@@ -341,7 +441,7 @@ def do_sum(text, lower, upper, var=None, context=None, funcs=None):
 
 def do_inverse(text, context=None, funcs=None):
     """Return (variable, branches) for the inverse function; x^2 has two branches, for example."""
-    sym, expr = resolve_working_var(_prepare(text, funcs), None, context)
+    sym, expr = resolve_working_var(_prepare(text, funcs, context), None, context)
     x, y = sympy.Dummy("x", real=True), sympy.Dummy("y", real=True)
     with _sympy_errors():
         branches = sympy.solve(expr.subs(sym, x) - y, x)
@@ -429,7 +529,7 @@ def do_householder(text, orders, start=None, context=None, funcs=None):
     They are only iterated if there is a starting point."""
     if not all(1 <= order <= _MAX_HOUSEHOLDER_ORDER for order in orders):
         raise InputError(f"order must be between 1 and {_MAX_HOUSEHOLDER_ORDER}")
-    sym, eq = resolve_working_var(_parse_equation(text, funcs), None, context)
+    sym, eq = resolve_working_var(_parse_equation(text, funcs, context), None, context)
     if not isinstance(eq, sympy.Eq):
         raise InputError(f"{text!r} is not an expression or equation to find a root of")
     f = eq.lhs - eq.rhs
